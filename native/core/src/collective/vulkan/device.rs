@@ -442,7 +442,7 @@ pub(crate) fn enum_physical_devices(instance: &ash::Instance) -> Hc4jResult<Vec<
         return Err(Hc4jError::Device("no Vulkan physical devices found".to_string()));
     }
 
-    let include_cpu = std::env::var("HC4J_COLLECTIVE_INCLUDE_CPU")
+    let include_cpu = crate::env_alias("HC4X_COLLECTIVE_INCLUDE_CPU", "HC4J_COLLECTIVE_INCLUDE_CPU")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 

@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use hc4rs::{Hc4jError, Hc4jResult};
@@ -13,6 +13,46 @@ pub struct HfSpec {
     pub owner: String,
     pub repo: String,
     pub filename: Option<String>,
+}
+
+fn is_valid_hf_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates that a HuggingFace relative filename/shard path cannot traverse outside the cache root.
+pub fn validate_safe_rel_path(rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains('\\')
+    {
+        return Err(format!("unsafe relative model path rejected: '{rel}'"));
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("unsafe relative model path rejected: '{rel}'"));
+        }
+    }
+    let path = Path::new(rel);
+    let mut has_component = false;
+    for comp in path.components() {
+        has_component = true;
+        match comp {
+            Component::Normal(_) => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) | Component::CurDir => {
+                return Err(format!("unsafe relative model path component rejected: '{rel}'"));
+            }
+        }
+    }
+    if !has_component {
+        return Err(format!("unsafe empty model path rejected: '{rel}'"));
+    }
+    Ok(path.to_path_buf())
 }
 
 /// Parses `hf://owner/repo[:file.gguf]` or `owner/repo[:file.gguf]` into [`HfSpec`].
@@ -39,10 +79,11 @@ pub fn parse_hf_spec(target: &str) -> Option<HfSpec> {
 
     let (repo_part, filename) = match body.split_once(':') {
         Some((r, f)) => {
-            if f.trim().is_empty() {
+            let f_trimmed = f.trim();
+            if validate_safe_rel_path(f_trimmed).is_err() {
                 return None;
             }
-            (r, Some(f.trim().to_owned()))
+            (r, Some(f_trimmed.to_owned()))
         }
         None => (body, None),
     };
@@ -50,7 +91,7 @@ pub fn parse_hf_spec(target: &str) -> Option<HfSpec> {
     let mut segments = repo_part.split('/');
     let owner = segments.next()?.trim();
     let repo = segments.next()?.trim();
-    if owner.is_empty() || repo.is_empty() || segments.next().is_some() {
+    if segments.next().is_some() || !is_valid_hf_slug(owner) || !is_valid_hf_slug(repo) {
         return None;
     }
 
@@ -127,17 +168,22 @@ pub fn resolve_model_target(target: &str) -> Result<PathBuf, String> {
         .map_err(|e| format!("failed to create cache directory {}: {e}", repo_dir.display()))?;
 
     if let Some(ref filename) = spec.filename {
-        let local_file = repo_dir.join(filename);
+        let safe_rel = validate_safe_rel_path(filename)?;
+        let local_file = repo_dir.join(&safe_rel);
         if !local_file.exists() {
             download_hf_file(&spec.owner, &spec.repo, filename, &local_file)?;
         }
         return Ok(local_file);
     }
 
-    // Query repo siblings list via HF API.
+    // Query repo siblings list via HF API and reject any unsafe paths.
     let siblings = fetch_hf_repo_files(&spec.owner, &spec.repo)?;
+    for entry in &siblings {
+        validate_safe_rel_path(entry)?;
+    }
     if let Some(gguf_name) = select_preferred_gguf_file(&siblings) {
-        let local_file = repo_dir.join(&gguf_name);
+        let safe_rel = validate_safe_rel_path(&gguf_name)?;
+        let local_file = repo_dir.join(&safe_rel);
         if !local_file.exists() {
             download_hf_file(&spec.owner, &spec.repo, &gguf_name, &local_file)?;
         }
@@ -183,7 +229,8 @@ pub fn resolve_model_target(target: &str) -> Result<PathBuf, String> {
         shards.sort();
         shards.dedup();
         for shard in shards {
-            let dst = repo_dir.join(&shard);
+            let safe_shard = validate_safe_rel_path(&shard)?;
+            let dst = repo_dir.join(&safe_shard);
             if !dst.exists() {
                 download_hf_file(&spec.owner, &spec.repo, &shard, &dst)?;
             }
@@ -198,7 +245,8 @@ pub fn resolve_model_target(target: &str) -> Result<PathBuf, String> {
             .iter()
             .find(|s| s.ends_with(".safetensors"))
             .ok_or_else(|| format!("{}/{} has no .safetensors weight file", spec.owner, spec.repo))?;
-        let dst = repo_dir.join(first_st);
+        let safe_st = validate_safe_rel_path(first_st)?;
+        let dst = repo_dir.join(&safe_st);
         if !dst.exists() {
             download_hf_file(&spec.owner, &spec.repo, first_st, &dst)?;
         }
@@ -276,13 +324,21 @@ fn run_curl_download(args: &[String]) -> Result<std::process::Output, String> {
         .map_err(|e| format!("failed invoking `{}`: {e}", curl_bin()))
 }
 
+fn part_path_for(dst: &Path) -> Result<PathBuf, String> {
+    let file_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid destination path: {}", dst.display()))?;
+    Ok(dst.with_file_name(format!("{file_name}.part")))
+}
+
 fn download_hf_file(owner: &str, repo: &str, filename: &str, dst: &Path) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating parent directory {}: {e}", parent.display()))?;
     }
     let url = format!("https://huggingface.co/{owner}/{repo}/resolve/main/{filename}");
-    let part = dst.with_extension("part");
+    let part = part_path_for(dst)?;
     let had_part = part.exists();
     eprintln!(
         "[hc4x] {} {url} -> {}",
@@ -406,5 +462,55 @@ mod tests {
 
         let fresh_args = build_download_args("out.part", "https://example.com/m.gguf", None, false);
         assert!(!fresh_args.iter().any(|a| a == "-C"));
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_invalid_hf_specs() {
+        for bad_rel in [
+            "",
+            "../evil.gguf",
+            "a/../../evil.gguf",
+            "/etc/passwd",
+            "..\\evil.gguf",
+            "sub\\file.gguf",
+            "./model.gguf",
+            "a/./b.gguf",
+            "a//b.gguf",
+            "bad\0file.gguf",
+        ] {
+            assert!(
+                validate_safe_rel_path(bad_rel).is_err(),
+                "expected '{bad_rel}' to be rejected"
+            );
+        }
+        assert!(validate_safe_rel_path("model-Q4_K_M.gguf").is_ok());
+        assert!(validate_safe_rel_path("weights/model-00001-of-00002.safetensors").is_ok());
+
+        for bad_spec in [
+            "hf://owner/../bad/repo",
+            "owner/../bad/repo",
+            "hf://owner/..",
+            "hf://owner/.:model.gguf",
+            "hf://own er/repo",
+            "hf://owner/repo:../evil.gguf",
+            "hf://owner/repo:a/../../evil.gguf",
+            "hf://owner/repo:/etc/passwd",
+            "hf://owner/repo:..\\evil.gguf",
+        ] {
+            assert_eq!(
+                parse_hf_spec(bad_spec),
+                None,
+                "expected invalid spec '{bad_spec}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn part_path_preserves_original_extension() {
+        let p1 = part_path_for(Path::new("/cache/model.safetensors")).unwrap();
+        let p2 = part_path_for(Path::new("/cache/model.bin")).unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(p1.file_name().unwrap(), "model.safetensors.part");
+        assert_eq!(p2.file_name().unwrap(), "model.bin.part");
     }
 }

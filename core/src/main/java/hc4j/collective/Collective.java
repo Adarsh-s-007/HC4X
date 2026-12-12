@@ -549,8 +549,6 @@ public final class Collective implements AutoCloseable {
                 throw new IllegalArgumentException("bias buffer has insufficient elements: " + bias.elements() + " < " + n);
             }
             biasHandle = bias.handleUnsafe();
-        } else if (bias != null) {
-            biasHandle = bias.handleUnsafe();
         }
 
         int actCode;

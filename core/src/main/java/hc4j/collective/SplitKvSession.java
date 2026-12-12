@@ -20,8 +20,10 @@ import hc4j.DType;
 import hc4j.Tensor;
 import hc4j.internal.collective.CpuFallbackKernels;
 import hc4j.internal.collective.NativeOptimizerBridge;
+import hc4j.internal.ffi.NativeCleaner;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Cleaner;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -95,8 +97,35 @@ public final class SplitKvSession implements AutoCloseable {
     private final int headDim;
     private final List<GpuWorker> gpuWorkers;
     private final CpuWorker cpuWorker;
-    private final Arena cpuArena;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Cleaner.Cleanable cleanable;
+
+    private static final class CleanupState implements Runnable {
+        private final List<GpuWorker> gpuWorkers;
+        private final Arena cpuArena;
+        private final AtomicBoolean closed;
+
+        CleanupState(List<GpuWorker> gpuWorkers, Arena cpuArena, AtomicBoolean closed) {
+            this.gpuWorkers = gpuWorkers;
+            this.cpuArena = cpuArena;
+            this.closed = closed;
+        }
+
+        @Override
+        public void run() {
+            if (closed.compareAndSet(false, true)) {
+                for (GpuWorker w : gpuWorkers) {
+                    w.close();
+                }
+                if (cpuArena != null) {
+                    try {
+                        cpuArena.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+    }
 
     private SplitKvSession(Collective collective, RolePlan rolePlan, int numHeads, int numKvHeads, int headDim,
                            List<GpuWorker> gpuWorkers, CpuWorker cpuWorker, Arena cpuArena) {
@@ -107,7 +136,7 @@ public final class SplitKvSession implements AutoCloseable {
         this.headDim = headDim;
         this.gpuWorkers = gpuWorkers;
         this.cpuWorker = cpuWorker;
-        this.cpuArena = cpuArena;
+        this.cleanable = NativeCleaner.register(this, new CleanupState(gpuWorkers, cpuArena, closed));
     }
 
     /**
@@ -238,16 +267,21 @@ public final class SplitKvSession implements AutoCloseable {
                     }
                 }
             }
+            if (currentToken != totalTokens) {
+                throw new IllegalArgumentException(
+                        "RolePlan splitKvAssignments sum (" + currentToken + ") != totalTokens (" + totalTokens + ")");
+            }
         } catch (Throwable t) {
             for (GpuWorker w : gpus) {
                 w.close();
             }
             try { cpuSharedArena.close(); } catch (Throwable ignored) {}
+            if (t instanceof Error e) throw e;
             if (t instanceof RuntimeException re) throw re;
             throw new RuntimeException("Failed to initialize SplitKvSession", t);
         }
 
-        return new SplitKvSession(collective, rolePlan, numHeads, numKvHeads, headDim, gpus, cpu, cpuSharedArena);
+        return new SplitKvSession(collective, rolePlan, numHeads, numKvHeads, headDim, List.copyOf(gpus), cpu, cpuSharedArena);
     }
 
     /**
@@ -410,16 +444,6 @@ public final class SplitKvSession implements AutoCloseable {
 
     @Override
     public void close() {
-        if (closed.compareAndSet(false, true)) {
-            for (GpuWorker w : gpuWorkers) {
-                w.close();
-            }
-            if (cpuArena != null) {
-                try {
-                    cpuArena.close();
-                } catch (Throwable ignored) {
-                }
-            }
-        }
+        cleanable.clean();
     }
 }

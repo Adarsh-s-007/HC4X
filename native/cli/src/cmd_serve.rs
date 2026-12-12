@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,6 +19,11 @@ use crate::args::ServeArgs;
 use crate::cmd_run::{build_prompt_tokens, resolve_distributed_ranks, select_chat_template};
 use crate::hf;
 
+const MAX_HEADERS: usize = 64;
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ACTIVE_CONNECTIONS: usize = 64;
+
 pub struct ServerEngineState {
     pub runner: UnifiedLlmRunner,
     pub tokenizer: Tokenizer,
@@ -29,10 +34,13 @@ pub struct ServerState {
     pub model_name: String,
     pub adapter_name: String,
     pub backend_name: String,
+    pub max_seq_len: usize,
     pub distributed_ranks: Option<u32>,
     pub default_stop_ids: Vec<u32>,
     pub engine: Mutex<ServerEngineState>,
     pub req_counter: AtomicU64,
+    pub cached_vram_mib: AtomicU64,
+    pub active_connections: AtomicUsize,
 }
 
 impl ServerState {
@@ -54,6 +62,8 @@ impl ServerState {
             .map_err(|e| format!("failed to load model {}: {e:?}", resolved_path.display()))?;
 
         let arch = runner.config().arch;
+        let max_seq_len = runner.max_seq_len();
+        let initial_vram_mib = runner.live_vram_bytes() / (1024 * 1024);
         let stop_ids = runner.config().eos_token_ids.clone();
         let template = select_chat_template(arch, detected_template, args.chat_template);
         let default_name = args.model_name.clone().unwrap_or_else(|| {
@@ -67,6 +77,7 @@ impl ServerState {
             model_name: default_name,
             adapter_name,
             backend_name: backend_label,
+            max_seq_len,
             distributed_ranks,
             default_stop_ids: stop_ids,
             engine: Mutex::new(ServerEngineState {
@@ -75,7 +86,17 @@ impl ServerState {
                 template,
             }),
             req_counter: AtomicU64::new(1),
+            cached_vram_mib: AtomicU64::new(initial_vram_mib),
+            active_connections: AtomicUsize::new(0),
         })
+    }
+}
+
+struct ConnectionGuard(Arc<ServerState>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.active_connections.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -99,10 +120,23 @@ pub fn bind_server(
     let handle = thread::spawn(move || {
         while !stop.load(Ordering::Acquire) {
             match listener.accept() {
-                Ok((stream, _peer)) => {
+                Ok((mut stream, _peer)) => {
                     let _ = stream.set_nonblocking(false);
+                    let prev = state.active_connections.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_ACTIVE_CONNECTIONS {
+                        state.active_connections.fetch_sub(1, Ordering::AcqRel);
+                        let _ = send_error(
+                            &mut stream,
+                            "503 Service Unavailable",
+                            "server busy: concurrent connection limit reached",
+                            "server_error",
+                        );
+                        continue;
+                    }
                     let st = Arc::clone(&state);
+                    let guard = ConnectionGuard(Arc::clone(&state));
                     thread::spawn(move || {
+                        let _guard = guard;
                         let _ = handle_connection(stream, &st);
                     });
                 }
@@ -178,16 +212,79 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> std::io::Res
     handle_http_rw(&mut reader, &mut stream, state)
 }
 
+enum BoundedLineError {
+    Io(std::io::Error),
+    TooLong,
+    InvalidUtf8,
+}
+
+impl From<std::io::Error> for BoundedLineError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, BoundedLineError> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                return Err(BoundedLineError::TooLong);
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = avail.len();
+        if buf.len() + take > max_bytes {
+            return Err(BoundedLineError::TooLong);
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(take);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| BoundedLineError::InvalidUtf8)
+}
+
 /// Processes a single HTTP/1.1 request from `reader` and writes the HTTP/1.1 response (or SSE stream) to `writer`.
 pub fn handle_http_rw<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     state: &ServerState,
 ) -> std::io::Result<()> {
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
+    let request_line = match read_bounded_line(reader, MAX_HEADER_LINE_BYTES) {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(BoundedLineError::Io(e)) => return Err(e),
+        Err(BoundedLineError::TooLong) => {
+            return send_error(
+                writer,
+                "431 Request Header Fields Too Large",
+                "HTTP request line exceeds 16 KiB limit",
+                "invalid_request_error",
+            );
+        }
+        Err(BoundedLineError::InvalidUtf8) => {
+            return send_error(
+                writer,
+                "400 Bad Request",
+                "HTTP request line is not valid UTF-8",
+                "invalid_request_error",
+            );
+        }
+    };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         return send_error(writer, "400 Bad Request", "malformed HTTP request line", "invalid_request_error");
@@ -195,26 +292,100 @@ pub fn handle_http_rw<R: BufRead, W: Write>(
     let method = parts[0];
     let raw_path = parts[1].split('?').next().unwrap_or(parts[1]);
 
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let line = match read_bounded_line(reader, MAX_HEADER_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(BoundedLineError::Io(e)) => return Err(e),
+            Err(BoundedLineError::TooLong) => {
+                return send_error(
+                    writer,
+                    "431 Request Header Fields Too Large",
+                    "HTTP header line exceeds 16 KiB limit",
+                    "invalid_request_error",
+                );
+            }
+            Err(BoundedLineError::InvalidUtf8) => {
+                return send_error(
+                    writer,
+                    "400 Bad Request",
+                    "HTTP header is not valid UTF-8",
+                    "invalid_request_error",
+                );
+            }
+        };
+        if line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("Content-Length")
-        {
-            content_length = v.trim().parse::<usize>().unwrap_or(0);
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return send_error(
+                writer,
+                "431 Request Header Fields Too Large",
+                "HTTP header count exceeds 64 limit",
+                "invalid_request_error",
+            );
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("Transfer-Encoding") {
+                if val.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                } else if !val.is_empty() && !val.eq_ignore_ascii_case("identity") {
+                    return send_error(
+                        writer,
+                        "501 Not Implemented",
+                        &format!("unsupported Transfer-Encoding '{val}'"),
+                        "invalid_request_error",
+                    );
+                }
+            } else if key.eq_ignore_ascii_case("Content-Length") {
+                let parsed = match val.parse::<usize>() {
+                    Ok(len) => len,
+                    Err(_) => {
+                        return send_error(
+                            writer,
+                            "400 Bad Request",
+                            "malformed Content-Length header",
+                            "invalid_request_error",
+                        );
+                    }
+                };
+                if let Some(prev) = content_length
+                    && prev != parsed
+                {
+                    return send_error(
+                        writer,
+                        "400 Bad Request",
+                        "conflicting Content-Length headers",
+                        "invalid_request_error",
+                    );
+                }
+                content_length = Some(parsed);
+            }
         }
     }
 
-    if content_length > 16 * 1024 * 1024 {
-        return send_error(writer, "413 Payload Too Large", "request body exceeds 16 MiB limit", "invalid_request_error");
+    if is_chunked {
+        return send_error(
+            writer,
+            "501 Not Implemented",
+            "Transfer-Encoding: chunked is not supported",
+            "invalid_request_error",
+        );
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
+    let body_len = content_length.unwrap_or(0);
+    if body_len > MAX_REQUEST_BODY_BYTES {
+        return send_error(writer, "413 Payload Too Large", "request body exceeds 4 MiB limit", "invalid_request_error");
+    }
+
+    let mut body = vec![0u8; body_len];
+    if body_len > 0 {
         reader.read_exact(&mut body)?;
     }
 
@@ -232,11 +403,7 @@ pub fn handle_http_rw<R: BufRead, W: Write>(
     }
 
     if method == "GET" && raw_path == "/health" {
-        let vram_mib = state
-            .engine
-            .try_lock()
-            .map(|g| g.runner.live_vram_bytes() / (1024 * 1024))
-            .unwrap_or(0);
+        let vram_mib = state.cached_vram_mib.load(Ordering::Relaxed);
         let payload = format!(
             "{{\"status\":\"ok\",\"model\":{},\"adapter\":{},\"backend\":{},\"vram_mib\":{}}}",
             escape_json_str(&state.model_name),
@@ -276,7 +443,7 @@ struct ChatCompletionParams {
     stops: Vec<String>,
 }
 
-fn parse_chat_request(body: &[u8]) -> Result<ChatCompletionParams, String> {
+fn parse_chat_request(body: &[u8], max_seq_cap: usize) -> Result<ChatCompletionParams, String> {
     let text = std::str::from_utf8(body).map_err(|_| "request body is not valid UTF-8".to_owned())?;
     let json = JsonValue::parse(text).map_err(|e| format!("invalid JSON body: {e:?}"))?;
 
@@ -310,20 +477,56 @@ fn parse_chat_request(body: &[u8]) -> Result<ChatCompletionParams, String> {
         });
     }
 
-    let max_tokens = json
-        .get("max_tokens")
-        .and_then(JsonValue::as_usize)
-        .unwrap_or(256);
-    let temperature = json
-        .get("temperature")
-        .and_then(JsonValue::as_f32)
-        .unwrap_or(0.0);
+    let cap = max_seq_cap.max(4096);
+    let max_tokens = match json.get("max_tokens") {
+        Some(v) if !v.is_null() => {
+            let n = v
+                .as_f64()
+                .ok_or_else(|| "`max_tokens` must be a positive integer".to_owned())?;
+            if !n.is_finite() || n <= 0.0 || n.fract() != 0.0 {
+                return Err("`max_tokens` must be a positive integer".to_owned());
+            }
+            (n.min(cap as f64) as usize).max(1)
+        }
+        _ => 256.min(cap),
+    };
+    let temperature = match json.get("temperature") {
+        Some(v) if !v.is_null() => {
+            let t = v
+                .as_f32()
+                .ok_or_else(|| "`temperature` must be a finite number >= 0.0".to_owned())?;
+            if !t.is_finite() || t < 0.0 {
+                return Err("`temperature` must be finite and >= 0.0".to_owned());
+            }
+            t
+        }
+        _ => 0.0,
+    };
     let top_k = json.get("top_k").and_then(JsonValue::as_usize).unwrap_or(40);
-    let top_p = json.get("top_p").and_then(JsonValue::as_f32).unwrap_or(0.95);
-    let repeat_penalty = json
-        .get("repeat_penalty")
-        .and_then(JsonValue::as_f32)
-        .unwrap_or(1.0);
+    let top_p = match json.get("top_p") {
+        Some(v) if !v.is_null() => {
+            let p = v
+                .as_f32()
+                .ok_or_else(|| "`top_p` must be a finite number in (0.0, 1.0]".to_owned())?;
+            if !p.is_finite() || p <= 0.0 || p > 1.0 {
+                return Err("`top_p` must be in (0.0, 1.0]".to_owned());
+            }
+            p
+        }
+        _ => 0.95,
+    };
+    let repeat_penalty = match json.get("repeat_penalty") {
+        Some(v) if !v.is_null() => {
+            let rp = v
+                .as_f32()
+                .ok_or_else(|| "`repeat_penalty` must be finite and > 0.0".to_owned())?;
+            if !rp.is_finite() || rp <= 0.0 {
+                return Err("`repeat_penalty` must be finite and > 0.0".to_owned());
+            }
+            rp
+        }
+        _ => 1.0,
+    };
     let seed = json.get("seed").and_then(JsonValue::as_u64).unwrap_or(42);
     let stream = json.get("stream").and_then(JsonValue::as_bool).unwrap_or(false);
 
@@ -358,7 +561,7 @@ fn handle_chat_completions<W: Write>(
     state: &ServerState,
     body: &[u8],
 ) -> std::io::Result<()> {
-    let params = match parse_chat_request(body) {
+    let params = match parse_chat_request(body, state.max_seq_len) {
         Ok(p) => p,
         Err(msg) => return send_error(stream, "400 Bad Request", &msg, "invalid_request_error"),
     };
@@ -431,12 +634,27 @@ fn handle_chat_completions<W: Write>(
             true
         });
 
+        state.cached_vram_mib.store(
+            runner.live_vram_bytes() / (1024 * 1024),
+            Ordering::Relaxed,
+        );
+
         if !socket_alive {
             return Ok(());
         }
         let finish_reason = match gen_res {
             Ok((_, stats)) => stats.finish_reason,
-            Err(_) => "stop".to_owned(),
+            Err(e) => {
+                eprintln!("[hc4x serve] stream generation error: {e}");
+                let err_chunk = format!(
+                    "data: {{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}\n\n",
+                    escape_json_str(&format!("inference failed: {e:?}"))
+                );
+                let _ = stream.write_all(err_chunk.as_bytes());
+                let _ = stream.write_all(b"data: [DONE]\n\n");
+                let _ = stream.flush();
+                return Ok(());
+            }
         };
         let end_chunk = format!(
             "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}]}}\n\n\
@@ -451,7 +669,12 @@ fn handle_chat_completions<W: Write>(
         return Ok(());
     }
 
-    match runner.generate_stream(tokenizer, &prompt_ids, &gen_cfg, &params.stops, |_| true) {
+    let gen_res = runner.generate_stream(tokenizer, &prompt_ids, &gen_cfg, &params.stops, |_| true);
+    state.cached_vram_mib.store(
+        runner.live_vram_bytes() / (1024 * 1024),
+        Ordering::Relaxed,
+    );
+    match gen_res {
         Ok((text, stats)) => {
             let total_toks = stats.prompt_tokens + stats.generated_tokens;
             let body = format!(

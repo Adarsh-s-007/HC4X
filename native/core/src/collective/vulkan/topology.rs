@@ -900,7 +900,7 @@ pub(crate) fn build_topology_and_profiles(
     }
     let num_physical = unique_phds.len();
 
-    let include_cpu = std::env::var("HC4J_COLLECTIVE_INCLUDE_CPU")
+    let include_cpu = crate::env_alias("HC4X_COLLECTIVE_INCLUDE_CPU", "HC4J_COLLECTIVE_INCLUDE_CPU")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
@@ -1066,7 +1066,7 @@ pub(crate) fn build_topology_and_profiles(
         });
     }
 
-    let force_tier_str = std::env::var("HC4J_COLLECTIVE_FORCE_TIER").ok();
+    let force_tier_str = crate::env_alias("HC4X_COLLECTIVE_FORCE_TIER", "HC4J_COLLECTIVE_FORCE_TIER");
     let force_tier = parse_force_tier(force_tier_str.as_deref())?;
 
     let mut edges = Vec::new();

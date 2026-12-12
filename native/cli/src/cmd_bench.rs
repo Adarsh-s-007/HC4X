@@ -300,6 +300,42 @@ fn bench_batched_gemv<T>(
     Ok(median_ms(&mut timings))
 }
 
+fn fill_nonzero_f32(len: usize, seed: usize) -> Vec<f32> {
+    (0..len)
+        .map(|i| (((i.wrapping_mul(seed).wrapping_add(3)) % 17) as f32 - 8.0) * 0.0625 + 0.03125)
+        .collect()
+}
+
+fn fill_nonzero_f16_bits(len: usize, rot: usize) -> Vec<u16> {
+    const PAT: [u16; 4] = [0x3400, 0x3800, 0xB400, 0x3600];
+    (0..len).map(|i| PAT[(i + rot) & 3]).collect()
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn fill_nonzero_f16_u32(words: usize, rot: usize) -> Vec<u32> {
+    const PAT: [u32; 4] = [0x3800_3400, 0x3600_B400, 0xB800_3200, 0x3A00_3500];
+    (0..words).map(|i| PAT[(i + rot) & 3]).collect()
+}
+
+fn fill_nonzero_quant_bytes(qt: QuantType, rows: usize, cols: usize) -> Result<Vec<u8>, String> {
+    let row_len = qt
+        .row_bytes(cols)
+        .map_err(|e| format!("{qt:?} row_bytes failed: {e:?}"))?;
+    let mut templates = Vec::with_capacity(4);
+    for t in 0..4 {
+        let row_f32 = fill_nonzero_f32(cols, t * 3 + 1);
+        let q = hc4rs::kernels::quant::quantize_row_cpu(qt, &row_f32)
+            .map_err(|e| format!("{qt:?} cpu quantize failed: {e:?}"))?;
+        templates.push(q);
+    }
+    let mut out = vec![0u8; rows * row_len];
+    for r in 0..rows {
+        let dst = &mut out[r * row_len..(r + 1) * row_len];
+        dst.copy_from_slice(&templates[r & 3]);
+    }
+    Ok(out)
+}
+
 pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     let engine = Engine::init().map_err(|e| format!("GPU engine init failed: {e:?}"))?;
     let (adapter, stats, _) = probe_engine_snapshot()?;
@@ -309,10 +345,12 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     let gemm_iters = if args.quick { 2 } else { 3 };
     let gemv_iters = if args.quick { 3 } else { 5 };
 
-    // 1. FP32 GEMM
-    let a_gemm = Tensor::zeros(&[gemm_dim, gemm_dim], DType::F32)
+    // 1. FP32 GEMM (deterministic non-zero operands to defeat zero/delta compression)
+    let a_gemm_data = fill_nonzero_f32(gemm_dim * gemm_dim, 1);
+    let b_gemm_data = fill_nonzero_f32(gemm_dim * gemm_dim, 5);
+    let a_gemm = Tensor::from_f32(&a_gemm_data, &[gemm_dim, gemm_dim])
         .map_err(|e| format!("alloc gemm A failed: {e:?}"))?;
-    let b_gemm = Tensor::zeros(&[gemm_dim, gemm_dim], DType::F32)
+    let b_gemm = Tensor::from_f32(&b_gemm_data, &[gemm_dim, gemm_dim])
         .map_err(|e| format!("alloc gemm B failed: {e:?}"))?;
     let fp32_gemm_ms = bench_op(&engine, gemm_iters, || {
         let _ = Linalg::matmul(&a_gemm, &b_gemm).map_err(|e| format!("FP32 GEMM failed: {e:?}"))?;
@@ -325,9 +363,9 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
 
     // 2. Decode GEMV (F16, Q8_0, Q4_K) — batched (16x) to measure sustained GPU bandwidth
     const GEMV_BATCH: usize = 16;
-    let x_vec = Tensor::zeros(&[1, gemv_dim], DType::F32)
+    let x_vec = Tensor::from_f32(&fill_nonzero_f32(gemv_dim, 2), &[1, gemv_dim])
         .map_err(|e| format!("alloc gemv X failed: {e:?}"))?;
-    let w_f16 = Tensor::zeros(&[gemv_dim, gemv_dim], DType::F16)
+    let w_f16 = Tensor::from_slice_f16_bits(&fill_nonzero_f16_bits(gemv_dim * gemv_dim, 0), &[gemv_dim, gemv_dim])
         .map_err(|e| format!("alloc gemv F16 failed: {e:?}"))?;
     let f16_gemv_ms = bench_batched_gemv(&engine, gemv_iters, GEMV_BATCH, || {
         Linalg::matmul_transposed_b(&x_vec, &w_f16).map_err(|e| format!("F16 GEMV failed: {e:?}"))
@@ -336,10 +374,8 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     let f16_bytes = (gemv_dim as f64) * (gemv_dim as f64) * 2.0;
     let f16_gemv_gbps = f16_bytes / ((f16_gemv_ms * 1e-3) * 1e9);
 
-    let q8_bytes_len = QuantType::Q8_0
-        .byte_size_for_elements((gemv_dim * gemv_dim) as u64)
-        .map_err(|e| format!("Q8_0 size err: {e:?}"))? as usize;
-    let q8_raw = vec![0u8; q8_bytes_len];
+    let q8_raw = fill_nonzero_quant_bytes(QuantType::Q8_0, gemv_dim, gemv_dim)?;
+    let q8_bytes_len = q8_raw.len();
     let w_q8 = QuantizedTensor::from_bytes(&q8_raw, QuantType::Q8_0, &[gemv_dim, gemv_dim])
         .map_err(|e| format!("Q8_0 upload failed: {e:?}"))?;
     let q8_0_gemv_ms = bench_batched_gemv(&engine, gemv_iters, GEMV_BATCH, || {
@@ -349,10 +385,8 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     let q8_0_speedup = if q8_0_gemv_ms > 0.0 { f16_gemv_ms / q8_0_gemv_ms } else { 0.0 };
     drop(w_q8);
 
-    let q4k_bytes_len = QuantType::Q4_K
-        .byte_size_for_elements((gemv_dim * gemv_dim) as u64)
-        .map_err(|e| format!("Q4_K size err: {e:?}"))? as usize;
-    let q4k_raw = vec![0u8; q4k_bytes_len];
+    let q4k_raw = fill_nonzero_quant_bytes(QuantType::Q4_K, gemv_dim, gemv_dim)?;
+    let q4k_bytes_len = q4k_raw.len();
     let w_q4k = QuantizedTensor::from_bytes(&q4k_raw, QuantType::Q4_K, &[gemv_dim, gemv_dim])
         .map_err(|e| format!("Q4_K upload failed: {e:?}"))?;
     let q4_k_gemv_ms = bench_batched_gemv(&engine, gemv_iters, GEMV_BATCH, || {
@@ -362,10 +396,8 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     let q4_k_speedup = if q4_k_gemv_ms > 0.0 { f16_gemv_ms / q4_k_gemv_ms } else { 0.0 };
     drop(w_q4k);
 
-    let q6k_bytes_len = QuantType::Q6_K
-        .byte_size_for_elements((gemv_dim * gemv_dim) as u64)
-        .map_err(|e| format!("Q6_K size err: {e:?}"))? as usize;
-    let q6k_raw = vec![0u8; q6k_bytes_len];
+    let q6k_raw = fill_nonzero_quant_bytes(QuantType::Q6_K, gemv_dim, gemv_dim)?;
+    let q6k_bytes_len = q6k_raw.len();
     let w_q6k = QuantizedTensor::from_bytes(&q6k_raw, QuantType::Q6_K, &[gemv_dim, gemv_dim])
         .map_err(|e| format!("Q6_K upload failed: {e:?}"))?;
     let q6_k_gemv_ms = bench_batched_gemv(&engine, gemv_iters, GEMV_BATCH, || {
@@ -383,7 +415,11 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
         Some((ms, tf)) => (Some(coopmat_dim_req), Some(ms), Some(tf)),
         None => (None, None, None),
     };
-    let coopmat_q4k_req = [128usize, 4096usize, 4096usize];
+    let coopmat_q4k_req = if args.quick {
+        [64usize, 1024usize, 1024usize]
+    } else {
+        [128usize, 4096usize, 4096usize]
+    };
     let (coopmat_q4k_shape, coopmat_q4k_ms, coopmat_q4k_tflops, coopmat_q4k_gbps) =
         match bench_vulkan_fast_coopmat_q4k(coopmat_q4k_req[0], coopmat_q4k_req[1], coopmat_q4k_req[2], gemm_iters) {
             Some((ms, tf, gbps)) => (Some(coopmat_q4k_req), Some(ms), Some(tf), Some(gbps)),
@@ -588,7 +624,7 @@ fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<V
         let Ok(set_q8) = dev.alloc_descriptor_set(&[&buf_a, &buf_q8]) else {
             return Vec::new();
         };
-        let _ = dev.upload_f32(&buf_a, &vec![0.1f32; dim]);
+        let _ = dev.upload_f32(&buf_a, &fill_nonzero_f32(dim, 1));
 
         let mut out = Vec::new();
 
@@ -597,6 +633,7 @@ fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<V
         if let Ok(buf_w) = dev.alloc_device(f16_bytes as u64)
             && let Ok(set_w) = dev.alloc_linear_descriptor_set(&buf_a, &buf_w, None, &buf_out, false)
         {
+            let _ = dev.upload_u32(&buf_w, &fill_nonzero_f16_u32(f16_bytes / 4, 0));
             if dev.begin_batch(false).is_ok() {
                 let _ = dev.dispatch(
                     pipe_names::GEMV_F16,
@@ -657,6 +694,9 @@ fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<V
             let Ok(buf_w) = dev.alloc_device(alloc_len as u64) else {
                 continue;
             };
+            if let Ok(q_bytes) = fill_nonzero_quant_bytes(q, dim, dim) {
+                let _ = dev.upload_buf_bytes(&buf_w, &q_bytes);
+            }
             let a_src = if use_dp4a { &buf_q8 } else { &buf_a };
             let Ok(set_w) = dev.alloc_linear_descriptor_set(a_src, &buf_w, None, &buf_out, false) else {
                 continue;
@@ -762,8 +802,8 @@ fn run_coopmat_timed(
     const COOP_BATCH: usize = 10;
 
     if dev.begin_batch(false).is_ok() {
-        for _ in 0..COOP_WARMUP {
-            let _ = dev.dispatch(pipe_name, set, &pc, gx, gy, 1, ProfileStage::Mlp, false);
+        for b_i in 0..COOP_WARMUP {
+            let _ = dev.dispatch(pipe_name, set, &pc, gx, gy, 1, ProfileStage::Mlp, b_i > 0);
         }
         let _ = dev.submit_batch_sync();
     }
@@ -771,8 +811,8 @@ fn run_coopmat_timed(
     for _ in 0..iters.max(1) {
         let t0 = Instant::now();
         if dev.begin_batch(false).is_ok() {
-            for _ in 0..COOP_BATCH {
-                let _ = dev.dispatch(pipe_name, set, &pc, gx, gy, 1, ProfileStage::Mlp, false);
+            for b_i in 0..COOP_BATCH {
+                let _ = dev.dispatch(pipe_name, set, &pc, gx, gy, 1, ProfileStage::Mlp, b_i > 0);
             }
             if dev.submit_batch_sync().is_ok() {
                 times.push((t0.elapsed().as_secs_f64() * 1000.0) / COOP_BATCH as f64);
@@ -804,6 +844,8 @@ fn bench_vulkan_fast_coopmat_gemm(dim: usize, iters: usize) -> Option<(f64, f64)
         let buf_a = dev.alloc_device(ab_bytes).ok()?;
         let buf_b = dev.alloc_device(ab_bytes).ok()?;
         let buf_out = dev.alloc_device(out_bytes).ok()?;
+        let _ = dev.upload_u32(&buf_a, &fill_nonzero_f16_u32((dim * dim) / 2, 0));
+        let _ = dev.upload_u32(&buf_b, &fill_nonzero_f16_u32((dim * dim) / 2, 2));
         let set = dev
             .alloc_linear_descriptor_set(&buf_a, &buf_b, None, &buf_out, false)
             .ok()?;
@@ -849,6 +891,10 @@ fn bench_vulkan_fast_coopmat_q4k(
         let buf_a = dev.alloc_device(a_bytes).ok()?;
         let buf_b = dev.alloc_device(b_bytes).ok()?;
         let buf_out = dev.alloc_device(out_bytes).ok()?;
+        let _ = dev.upload_u32(&buf_a, &fill_nonzero_f16_u32((m * k) / 2, 1));
+        if let Ok(q4k_bytes) = fill_nonzero_quant_bytes(QuantType::Q4_K, n, k) {
+            let _ = dev.upload_buf_bytes(&buf_b, &q4k_bytes);
+        }
         let set = dev
             .alloc_linear_descriptor_set(&buf_a, &buf_b, None, &buf_out, false)
             .ok()?;

@@ -75,7 +75,7 @@ pub fn compute_fingerprint(include_cpu: bool, devices: &[PhysDeviceSummary]) -> 
 
 /// Checks whether caching is bypassed by environment variables.
 pub fn should_bypass_cache() -> bool {
-    if let Ok(val) = std::env::var("HC4J_COLLECTIVE_REPROBE") {
+    if let Some(val) = crate::env_alias("HC4X_COLLECTIVE_REPROBE", "HC4J_COLLECTIVE_REPROBE") {
         let trimmed = val.trim();
         if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
             return true;
@@ -87,7 +87,7 @@ pub fn should_bypass_cache() -> bool {
             return true;
         }
     }
-    if let Ok(val) = std::env::var("HC4J_COLLECTIVE_FORCE_TIER") {
+    if let Some(val) = crate::env_alias("HC4X_COLLECTIVE_FORCE_TIER", "HC4J_COLLECTIVE_FORCE_TIER") {
         let trimmed = val.trim().to_ascii_lowercase();
         if !trimmed.is_empty() && trimmed != "auto" {
             return true;

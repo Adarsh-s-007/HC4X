@@ -14,7 +14,7 @@ Safe Rust crates in [`native/`](../../native/): `hc4rs` (core GPU engine, memory
   - Metadata & views: `id`, `shape`, `strides`, `offset`, `numel`, `dtype`, `is_contiguous`, `contiguous`, `reshape`, `permute`, `unsqueeze`, `broadcast_to`, `slice_ranges`.
   - Transfers & casts: `residency`, `to_f32_vec` / `to_vec_f32`, `to_i32_vec` / `to_vec_i32`, `to_f16`, `to_f32`.
   - Arithmetic & unary: `add`, `sub`, `mul`, `div`, `add_in_place`, `mul_in_place`, `add_scalar`, `mul_scalar`, `mul_scalar_in_place`, `tanh`.
-- **`QuantizedTensor` & `QuantType`:** `QuantType::{Q4_0, Q8_0, Q4K, Q6K}`; `from_bytes`, `quantize_from_f32`, `dequantize`, `id`, `shape`, `numel`, `quant_type`, `byte_size`, `residency`.
+- **`QuantizedTensor` & `QuantType`:** `QuantType::{Q4_0, Q8_0, Q4_K, Q6_K}`; `from_bytes`, `quantize_from_f32`, `dequantize`, `id`, `shape`, `numel`, `quant_type`, `byte_size`, `residency`.
 
 ---
 
@@ -38,8 +38,11 @@ Safe Rust crates in [`native/`](../../native/): `hc4rs` (core GPU engine, memory
 ## 4. Native LLM Runtime (`hc4x-llm`)
 
 Exports from `native/llm/src/lib.rs`:
-- **`Model::load(path)` / `Model::load_with_dtype(path, dtype)`:** Auto-detects `.gguf`, `.safetensors`, `*.safetensors.index.json`, or HF model directory; consumes config, weights, tokenizer, and chat template. Call `model.into_runner(max_seq_len)` to obtain `(LlmRunner, Tokenizer, ChatTemplate)`.
+- **`LlmBackend` & `UnifiedLlmRunner`:** `LlmBackend::{Auto, VulkanFast, Wgpu}` (`LlmBackend::from_env()`), `UnifiedLlmRunner::load_with_dtype(path, target_dtype, max_seq_len, kv_dtype, requested, distributed_ranks)` — automatically selects bare-metal `VulkanFastRunner` on supported Linux/Windows Vulkan hosts (with `F16` KV-cache, `dp4a`, and `VK_KHR_cooperative_matrix`), falling back gracefully to portable `LlmRunner` (`wgpu`) for `--distributed`, macOS Metal, or DX12. Supports `warmup`, `generate_stream`, `reset_kv_cache`, `live_vram_bytes`, `config`, and `max_seq_len`.
+- **`VulkanFastRunner` (`vulkan_runner.rs`, Linux/Windows):** `load_with_dtype`, `prefill_last`, `decode_step`, `generate_stream`, `reset_kv_cache`, `kv_dtype`, `kv_cache_bytes`, `live_vram_bytes`, `last_profiler`, `backend_label`.
+- **`Model::load(path)` / `Model::load_with_dtype(path, dtype)`:** Auto-detects `.gguf`, `.safetensors`, `*.safetensors.index.json`, or HF model directory; consumes config, weights, tokenizer, and chat template. Call `model.into_runner(max_seq_len)` or `into_runner_with_kv_dtype(max_seq_len, kv_dtype)` to obtain `(LlmRunner, Tokenizer, ChatTemplate)`.
 - **`ModelArch` (`config.rs`):** `Llama`, `Qwen2`, `Qwen3`, `Mistral`, `Gemma` (covers `gemma`, `gemma2`, `gemma3[_text]`, `gemma4[_text]`).
-- **`LlmRunner` & `GenerationConfig`:** `generate`, `generate_stream`, `reset_cache`, `prefill_tokens`, `decode_token`.
+- **`LlmRunner` (`runner.rs`) & `GenerationConfig`:** `new`, `new_with_kv_dtype`, `kv_dtype`, `kv_cache_bytes`, `attach_distributed`, `distributed_stats`, `generate`, `generate_stream`, `reset`, `reset_kv_cache`, `forward_token`, `forward_batch`, `forward_prefill_last`.
+- **`DistributedRuntime`, `PersistentSplitKv` & `DistributedTpMlp` (`distributed.rs`):** Persistent zero-reupload multi-worker KV shards (`PersistentSplitKv::from_role_plan`) and GGML-aligned Tensor-Parallel SwiGLU/GeGLU MLP sharding (`DistributedTpMlp::from_role_plan`, `forward_layer`) attached to `LlmRunner`.
 - **`generate_text(runner, tokenizer, prompt, add_special_tokens, cfg, on_text)`:** End-to-end streaming UTF-8 helper.
 - **`Tokenizer` / `StreamDecoder` / `ChatTemplate` / `Sampler` / `SafetensorsReader` / `JsonValue`:** Zero-dependency BPE + SentencePiece tokenizers, template formatters (`ChatMl`, `Llama3`, `Gemma`, `Mistral`, `Raw`), SplitMix64 + top-k/top-p/repeat-penalty sampler, and Safetensors reader/writer.

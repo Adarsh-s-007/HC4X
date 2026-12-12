@@ -19,12 +19,16 @@ All 4 formats are verified in `native/core/src/kernels/quant/types.rs` (`block_e
 
 ---
 
-## 2. Fused Quantized Kernels (`kernels/quant/`)
+## 2. Fused Quantized Kernels (`kernels/quant/` & `vulkan_fast/`)
 
-- **Decode GEMV (`M == 1`, `gemv_quant_wgsl`):** Dispatches `@workgroup_size(256)` (`8` rows/workgroup, `32` lanes/row). Reads packed weight blocks directly in registers and reduces across 32 lanes via `subgroupAdd` when `subgroup_min == subgroup_max == 32`, falling back to shared memory `partial[256]` otherwise (e.g. `subgroups=false` Intel iGPUs or wave64 AMD GPUs).
-- **Prefill GEMM (`M > 1`, `gemm_tiled16_quant_wgsl`):** `16×16` shared-memory tile calling `dequant_at` into `tile_b[256]`.
-- **Quantized Embedding (`embedding_quant_wgsl`):** Indexed row gather (`I32` token IDs → `F32` `[num_tokens, hidden_dim]`).
-- **Explicit Dequantization (`dequantize_f32_wgsl`):** Unpacks `[N]` or `[rows, cols]` `QuantizedTensor` → contiguous `f32` `Tensor`.
+- **Bare-Metal Vulkan (`vulkan_fast/` over `ash`, Linux/Windows):**
+  - **Decode GEMV (`M == 1`):** Dynamic `Q8_1` activation quantization + SPIR-V 1.6 `OpSDot` (`dp4a`) integer dot-product kernels (`Q8_1 × Q4_K` / `Q6_K` / `Q8_0` / `Q4_0`), plus portable `u32` fallback kernels when `dp4a` is unavailable.
+  - **Prefill GEMM (`M >= 16`):** Pure-Rust SPIR-V 1.6 `VK_KHR_cooperative_matrix` (`16×16×16` FP16→FP32) fused `coopmat_gemm_q4k` (loads `Q4_K` super-blocks directly into shared memory with zero F16 VRAM intermediate) and double-buffered `coopmat_gemm_f16` (paired with `dequant_to_f16` for `Q6_K`/`Q8_0`/`Q4_0`).
+- **Portable `wgpu` Kernels (`kernels/quant/`):**
+  - **Decode GEMV (`M == 1`, `gemv_quant_multirow_wgsl`):** Multi-row (`n_rows ∈ {1, 2, 4}`) coalesced `u32` readers supporting wave32 (`Subgroup32`), wave64 (`Subgroup64`), hybrid subgroup sizes (`SubgroupHybrid32`/`SubgroupHybrid64`), and shared-memory fallback when subgroups are absent.
+  - **Prefill GEMM (`M > 1`):** `gemm_tiled64_quant_wgsl` (`64×64` cooperative-dequant shared-memory tile), or `dequantize_f16_wgsl` + native `F16` `TILE_128` matrix multiplication for high `M`, alongside legacy `gemm_tiled16_quant_wgsl`.
+  - **Quantized Embedding (`embedding_quant_wgsl`):** Indexed row gather (`I32` token IDs → `F32` `[num_tokens, hidden_dim]`).
+  - **Explicit Dequantization (`dequantize_f32_wgsl` / `dequantize_f16_wgsl`):** Unpacks `[N]` or `[rows, cols]` `QuantizedTensor` → contiguous `f32` or packed `f16`.
 
 ---
 
@@ -33,7 +37,7 @@ All 4 formats are verified in `native/core/src/kernels/quant/types.rs` (`block_e
 - **Rust (`hc4rs`):**
   ```rust
   use hc4rs::{Linalg, Nn, QuantType, QuantizedTensor, Tensor};
-  let qw = QuantizedTensor::from_bytes(&bytes, QuantType::Q4K, &[out_dim, in_dim])?;
+  let qw = QuantizedTensor::from_bytes(&bytes, QuantType::Q4_K, &[out_dim, in_dim])?;
   let y = Linalg::matmul_quantized(&x, &qw)?;          // x @ qw^T
   let emb = Nn::embedding_quantized(&qw, &token_ids)?; // token lookup
   let full_f32 = qw.dequantize()?;
