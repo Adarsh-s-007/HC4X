@@ -172,6 +172,31 @@ fn send_error<W: Write>(stream: &mut W, status: &str, msg: &str, err_type: &str)
     send_json_response(stream, status, &body)
 }
 
+fn send_sse_terminal<W: Write>(
+    stream: &mut W,
+    cmpl_id: &str,
+    created: u64,
+    model_name: &str,
+    result: Result<&str, &str>,
+) -> std::io::Result<()> {
+    let event = match result {
+        Ok(finish_reason) => format!(
+            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}]}}\n\n\
+             data: [DONE]\n\n",
+            escape_json_str(cmpl_id),
+            created,
+            escape_json_str(model_name),
+            escape_json_str(finish_reason)
+        ),
+        Err(msg) => format!(
+            "data: {{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}\n\n",
+            escape_json_str(msg)
+        ),
+    };
+    stream.write_all(event.as_bytes())?;
+    stream.flush()
+}
+
 fn handle_connection(mut stream: TcpStream, state: &ServerState) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -434,20 +459,22 @@ fn handle_chat_completions<W: Write>(
         if !socket_alive {
             return Ok(());
         }
-        let finish_reason = match gen_res {
-            Ok((_, stats)) => stats.finish_reason,
-            Err(_) => "stop".to_owned(),
-        };
-        let end_chunk = format!(
-            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}]}}\n\n\
-             data: [DONE]\n\n",
-            escape_json_str(&cmpl_id),
-            created,
-            escape_json_str(&state.model_name),
-            escape_json_str(&finish_reason)
-        );
-        let _ = stream.write_all(end_chunk.as_bytes());
-        let _ = stream.flush();
+        match gen_res {
+            Ok((_, stats)) => send_sse_terminal(
+                stream,
+                &cmpl_id,
+                created,
+                &state.model_name,
+                Ok(&stats.finish_reason),
+            )?,
+            Err(e) => send_sse_terminal(
+                stream,
+                &cmpl_id,
+                created,
+                &state.model_name,
+                Err(&format!("inference failed: {e:?}")),
+            )?,
+        }
         return Ok(());
     }
 
@@ -477,5 +504,31 @@ fn handle_chat_completions<W: Write>(
             &format!("inference failed: {e:?}"),
             "server_error",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::send_sse_terminal;
+
+    #[test]
+    fn streaming_inference_error_is_explicit_and_not_a_successful_completion() {
+        let mut output = Vec::new();
+        send_sse_terminal(
+            &mut output,
+            "chatcmpl-test",
+            1,
+            "test-model",
+            Err("inference failed: \"device lost\""),
+        )
+        .unwrap();
+
+        let event = String::from_utf8(output).unwrap();
+        assert_eq!(
+            event,
+            "data: {\"error\":{\"message\":\"inference failed: \\\"device lost\\\"\",\"type\":\"server_error\"}}\n\n"
+        );
+        assert!(!event.contains("[DONE]"));
+        assert!(!event.contains("\"finish_reason\""));
     }
 }

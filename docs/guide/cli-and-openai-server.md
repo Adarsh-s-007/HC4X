@@ -45,6 +45,8 @@ Starts an OpenAI-compatible HTTP/1.1 server (`TcpListener`, `16 MiB` request cap
   - `POST /v1/chat/completions` (JSON + SSE `"stream": true`; returns standard `usage` plus `"hc4x_timings"` with `prefill_ms`, `decode_ms`, `prefill_tok_s`, `decode_tok_s`)
   - `OPTIONS *` (`204 No Content` CORS preflight)
 
+For streaming requests, an inference failure after the SSE response begins is sent as a `data` event containing an `error` object; the server closes the stream without a successful finish chunk or `[DONE]`.
+
 Compatible with Open WebUI, Cline, Cursor, Continue, and standard OpenAI client SDKs (base URL `http://127.0.0.1:8080/v1`).
 
 ### `hc4x bench`
