@@ -270,7 +270,7 @@ jobs:
             -PskipRustBuild=true \
             -PnativesBundleDir=release-artifacts/natives \
             -PattachNativeJarsDir=release-final/jars
-          (cd core/build/staging-repo && zip -r ../../central-bundle.zip .)
+          (cd core/build/staging-repo && zip -r ../central-bundle.zip .)
           curl -fsSL -X POST \
             -H "Authorization: Bearer ${CENTRAL_TOKEN}" \
             -F "bundle=@core/build/central-bundle.zip" \

@@ -207,7 +207,7 @@ jobs:
 
       - name: Run Rust headless unit and shader validation tests
         run: |
-          cargo test --manifest-path native/Cargo.toml -p hc4rs --lib -- shader_validation planner slab lru budget spill
+          cargo test --manifest-path native/Cargo.toml -p hc4rs --lib
           cargo test --manifest-path native/Cargo.toml -p hc4x-ffi --lib
           cargo test --manifest-path native/Cargo.toml -p hc4x-llm --lib
           cargo test --manifest-path native/Cargo.toml -p hc4x-cli --lib
