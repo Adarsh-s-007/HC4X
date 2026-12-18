@@ -65,15 +65,13 @@ use shaders::{
 };
 use shaders_ops::{
     AttnSubgroupMode, wgsl_add_in_place, wgsl_argmax_stage1, wgsl_argmax_stage2,
-
-       wgsl_attention_online_softmax, wgsl_attention_online_softmax_bf16,
+    wgsl_attention_online_softmax, wgsl_attention_online_softmax_bf16,
     wgsl_attention_online_softmax_dyn, wgsl_attention_online_softmax_hd,
     wgsl_cast_f32_to_f16, wgsl_embedding, wgsl_gated_act_mul_sep,
     wgsl_gated_act_mul_split, wgsl_kv_append, wgsl_kv_append_bf16,
     wgsl_kv_append_dyn, wgsl_residual_rms_norm_opt, wgsl_rms_norm_opt,
     wgsl_rope, wgsl_rope_dyn, wgsl_rope_kv_append, wgsl_rope_kv_append_dyn,
     wgsl_softcap_tanh, wgsl_split_qkv,
-
 };
 
 const STAGING_CHUNK_BYTES: usize = 32 * 1024 * 1024;
@@ -711,7 +709,7 @@ impl VulkanFastDevice {
             self.pipelines.ensure_pipeline(name, 4, "main", &spv)?;
         }
 
-          for (name, is_f16, max_hd) in [
+        for (name, is_f16, max_hd) in [
             (pipe_names::DECODE_ATTN_F16_DYN, true, 256u32),
             (pipe_names::DECODE_ATTN_F32_DYN, false, 256),
             (pipe_names::DECODE_ATTN_F16_128_DYN, true, 128),
@@ -729,9 +727,7 @@ impl VulkanFastDevice {
             let src = wgsl_attention_online_softmax_bf16(sg_mode, is_dec);
             let spv = compile_wgsl_to_spv(name, &src, "main", attn_flags)?;
             self.pipelines.ensure_pipeline(name, 4, "main", &spv)?;
-        
-
-        
+        }
 
         Ok(())
     }
