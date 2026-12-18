@@ -729,7 +729,7 @@ impl VulkanFastDevice {
             let src = wgsl_attention_online_softmax_bf16(sg_mode, is_dec);
             let spv = compile_wgsl_to_spv(name, &src, "main", attn_flags)?;
             self.pipelines.ensure_pipeline(name, 4, "main", &spv)?;
-        }
+        
 
         
 
