@@ -50,11 +50,9 @@ public final class BatchedMatmulOps {
      * @param a left batched {@code f32} tensor
      * @param b right batched {@code f32} tensor
      * @param res destination {@code f32} tensor
-     * @param transposeA reserved transpose flag
-     * @param transposeB reserved transpose flag
      * @return {@code res}
      */
-    public static Tensor batchedMatmul(Tensor a, Tensor b, Tensor res, boolean transposeA, boolean transposeB) {
+    public static Tensor batchedMatmul(Tensor a, Tensor b, Tensor res) {
         Objects.requireNonNull(a, "a");
         Objects.requireNonNull(b, "b");
         Objects.requireNonNull(res, "res");

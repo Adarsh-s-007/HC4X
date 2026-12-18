@@ -69,12 +69,12 @@ pub fn destroy_backend(handle: u64) -> Hc4jResult<()> {
         .ok_or(Hc4jError::NotFound)
 }
 
-/// Creates a collective backend instance according to `HC4J_COLLECTIVE_BACKEND`.
+/// Creates a collective backend instance according to `HC4X_COLLECTIVE_BACKEND` / `HC4J_COLLECTIVE_BACKEND`.
 pub fn create_backend(ranks: u32) -> Hc4jResult<Arc<dyn CollectiveBackend>> {
-    let backend_var = std::env::var("HC4J_COLLECTIVE_BACKEND")
+    let backend_var = crate::env_alias("HC4X_COLLECTIVE_BACKEND", "HC4J_COLLECTIVE_BACKEND")
         .map(|v| v.to_ascii_lowercase())
-        .unwrap_or_else(|_| "auto".to_string());
-    let _force_tier_active = std::env::var("HC4J_COLLECTIVE_FORCE_TIER")
+        .unwrap_or_else(|| "auto".to_string());
+    let _force_tier_active = crate::env_alias("HC4X_COLLECTIVE_FORCE_TIER", "HC4J_COLLECTIVE_FORCE_TIER")
         .map(|v| {
             let t = v.trim().to_ascii_lowercase();
             !t.is_empty() && t != "auto"

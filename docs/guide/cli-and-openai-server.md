@@ -36,7 +36,7 @@ Runs one-shot generation (`--prompt`) or an interactive multi-turn REPL (`/clear
 Setting `HC4X_DISABLE_COOPMAT=1` forces tiled WGSL / `MATMUL_F32_F16` prefill instead of `VK_KHR_cooperative_matrix`.
 
 ### `hc4x serve <model>`
-Starts an OpenAI-compatible HTTP/1.1 server (`TcpListener`, `16 MiB` request cap, `30s` read timeout). Requests serialize cleanly behind `Mutex<ServerEngineState>` (no continuous batching or prefix caching in `v0.1.0`; `--distributed` passes `HostCpuProfile::disabled()`).
+Starts an OpenAI-compatible HTTP/1.1 server (`TcpListener`, `4 MiB` request cap, `30s` read timeout). Requests serialize cleanly behind `Mutex<ServerEngineState>` (no continuous batching or prefix caching in `v0.1.0`; `--distributed` passes `HostCpuProfile::disabled()`).
 
 - **Flags:** `--host 127.0.0.1`, `--port 8080`, `--model-name <alias>`, `--max-seq-len 2048`, `--backend <auto|vulkan-fast|wgpu>`, `--dtype f16`, `--kv-dtype f16`, `--chat-template auto`, `--distributed [ranks]`.
 - **Endpoints:**

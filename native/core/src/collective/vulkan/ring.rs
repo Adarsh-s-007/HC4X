@@ -428,15 +428,15 @@ pub(crate) fn ring_allreduce_ordered(
     res
 }
 
-/// Transfers `total_elements` from `src_rank` -> `dst_rank` across a persistent edge channel.
+/// Transfers `total_elements` from `src_rank` -> `dst_rank` across a pre-ensured persistent edge channel.
 /// When `reduce_into_dst` is true, accumulates into `dst_buf` via fused copy+reduce CB;
 /// otherwise copies directly into `dst_buf`.
 #[allow(clippy::too_many_arguments)]
-fn transfer_edge_persistent(
+fn transfer_edge_prepared(
     nodes: &[GpuNode],
-    pipelines: &mut [Option<&mut ReducePipeline>],
-    channels: &mut EdgeChannelCache,
-    graph: &TopoGraph,
+    src_syncs: &[crate::collective::vulkan::pipeline::RankSlotSync],
+    dst_pipe: &mut ReducePipeline,
+    channels: &EdgeChannelCache,
     src_rank: usize,
     dst_rank: usize,
     src_buf: vk::Buffer,
@@ -450,21 +450,8 @@ fn transfer_edge_persistent(
     let total_bytes = (total_elements * 4) as vk::DeviceSize;
     let dual_queue = nodes[src_rank].has_dual_queue() && nodes[dst_rank].has_dual_queue();
     let num_slices = sub_slice_count(total_bytes, total_elements, dual_queue);
-    let max_slice_len = (total_elements / num_slices) + usize::from(!total_elements.is_multiple_of(num_slices));
-    let max_slice_bytes = (max_slice_len * 4) as vk::DeviceSize;
     let direct_reduce = direct_reduce_enabled();
     let spin_us = spin_us_budget();
-
-    if reduce_into_dst {
-        pipelines[dst_rank]
-            .as_deref_mut()
-            .unwrap()
-            .ensure_recv_slots(&nodes[dst_rank], max_slice_bytes)?;
-    }
-    let tier = *graph.tier(src_rank, dst_rank);
-    if channels.ensure_edge(&nodes[src_rank], &nodes[dst_rank], src_rank, dst_rank, tier, max_slice_bytes)? {
-        pipelines[dst_rank].as_deref_mut().unwrap().invalidate_desc_cache();
-    }
 
     let edge = channels.edge(src_rank, dst_rank);
 
@@ -477,8 +464,8 @@ fn transfer_edge_persistent(
         let offset_bytes = (elem_start * 4) as vk::DeviceSize;
         let slice_bytes = (slice_len * 4) as vk::DeviceSize;
         let slot_ref = edge.slot(slot);
-        let src_sync = *pipelines[src_rank].as_deref().unwrap().sync(slot);
-        let dst_sync = *pipelines[dst_rank].as_deref().unwrap().sync(slot);
+        let src_sync = src_syncs[slot];
+        let dst_sync = *dst_pipe.sync(slot);
 
         submit_cb_with_fence(&nodes[src_rank], nodes[src_rank].send_queue, src_sync.send_cb, src_sync.send_fence, |cb| unsafe {
             let region = vk::BufferCopy {
@@ -494,7 +481,6 @@ fn transfer_edge_persistent(
         slot_ref.copy_host_if_staged(slice_bytes);
 
         let use_direct = direct_reduce && slot_ref.dst_supports_storage();
-        let dst_pipe = pipelines[dst_rank].as_deref_mut().unwrap();
         submit_cb_with_fence(&nodes[dst_rank], nodes[dst_rank].queue, dst_sync.recv_cb, dst_sync.recv_fence, |cb| {
             if reduce_into_dst {
                 if use_direct {
@@ -537,10 +523,168 @@ fn transfer_edge_persistent(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn prepare_island_edge(
+    nodes: &[GpuNode],
+    pipelines: &mut [Option<&mut ReducePipeline>],
+    channels: &mut EdgeChannelCache,
+    graph: &TopoGraph,
+    src_rank: usize,
+    dst_rank: usize,
+    total_elements: usize,
+    reduce_into_dst: bool,
+) -> Hc4jResult<()> {
+    let total_bytes = (total_elements * 4) as vk::DeviceSize;
+    let dual_queue = nodes[src_rank].has_dual_queue() && nodes[dst_rank].has_dual_queue();
+    let num_slices = sub_slice_count(total_bytes, total_elements, dual_queue);
+    let max_slice_len = (total_elements / num_slices) + usize::from(!total_elements.is_multiple_of(num_slices));
+    let max_slice_bytes = (max_slice_len * 4) as vk::DeviceSize;
+
+    if reduce_into_dst {
+        pipelines[dst_rank]
+            .as_deref_mut()
+            .unwrap()
+            .ensure_recv_slots(&nodes[dst_rank], max_slice_bytes)?;
+    }
+    let tier = *graph.tier(src_rank, dst_rank);
+    if channels.ensure_edge(&nodes[src_rank], &nodes[dst_rank], src_rank, dst_rank, tier, max_slice_bytes)? {
+        pipelines[dst_rank].as_deref_mut().unwrap().invalidate_desc_cache();
+    }
+    Ok(())
+}
+
+fn execute_island_transfers(
+    nodes: &[GpuNode],
+    isl: &IslandInfo,
+    isl_pipes: &mut [(usize, &mut ReducePipeline)],
+    channels: &EdgeChannelCache,
+    user_buffers: &[vk::Buffer],
+    total_elements: usize,
+    reduce_to_leader: bool,
+) -> Hc4jResult<()> {
+    let leader = isl.leader_rank as usize;
+    for &m in &isl.members {
+        let member = m as usize;
+        if member == leader {
+            continue;
+        }
+        let (src_rank, dst_rank) = if reduce_to_leader { (member, leader) } else { (leader, member) };
+        let src_syncs = isl_pipes
+            .iter()
+            .find(|(r, _)| *r == src_rank)
+            .map(|(_, p)| p.sync)
+            .expect("missing src ReducePipeline in island");
+        let dst_pipe = isl_pipes
+            .iter_mut()
+            .find(|(r, _)| *r == dst_rank)
+            .map(|(_, p)| &mut **p)
+            .expect("missing dst ReducePipeline in island");
+        transfer_edge_prepared(
+            nodes,
+            &src_syncs,
+            dst_pipe,
+            channels,
+            src_rank,
+            dst_rank,
+            user_buffers[src_rank],
+            user_buffers[dst_rank],
+            total_elements,
+            reduce_to_leader,
+        )?;
+    }
+    Ok(())
+}
+
+fn run_island_phase_parallel(
+    nodes: &[GpuNode],
+    pipelines: &mut [Option<&mut ReducePipeline>],
+    channels: &EdgeChannelCache,
+    user_buffers: &[vk::Buffer],
+    total_elements: usize,
+    islands: &[IslandInfo],
+    reduce_to_leader: bool,
+) -> Hc4jResult<()> {
+    let active_islands: Vec<&IslandInfo> = islands
+        .iter()
+        .filter(|isl| isl.members.len() > 1)
+        .collect();
+    if active_islands.is_empty() {
+        return Ok(());
+    }
+
+    // Partition disjoint per-rank ReducePipelines across islands so Phase 1 / Phase 3 execute
+    // concurrently across disjoint islands via std::thread::scope.
+    let mut per_island_pipes: Vec<Vec<(usize, &mut ReducePipeline)>> =
+        Vec::with_capacity(active_islands.len());
+    for isl in &active_islands {
+        let mut group = Vec::with_capacity(isl.members.len());
+        for &m in &isl.members {
+            let r = m as usize;
+            if let Some(p) = pipelines[r].take() {
+                group.push((r, p));
+            }
+        }
+        per_island_pipes.push(group);
+    }
+
+    let results: Vec<Hc4jResult<()>> = if active_islands.len() == 1 {
+        let isl = active_islands[0];
+        let pipes = &mut per_island_pipes[0];
+        vec![execute_island_transfers(
+            nodes,
+            isl,
+            pipes,
+            channels,
+            user_buffers,
+            total_elements,
+            reduce_to_leader,
+        )]
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = active_islands
+                .iter()
+                .zip(per_island_pipes.iter_mut())
+                .map(|(isl, isl_pipes)| {
+                    scope.spawn(move || {
+                        execute_island_transfers(
+                            nodes,
+                            isl,
+                            isl_pipes,
+                            channels,
+                            user_buffers,
+                            total_elements,
+                            reduce_to_leader,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(Hc4jError::Device("island transfer worker thread panicked".to_owned()))
+                    })
+                })
+                .collect()
+        })
+    };
+
+    for group in per_island_pipes {
+        for (r, p) in group {
+            pipelines[r] = Some(p);
+        }
+    }
+
+    for res in results {
+        res?;
+    }
+    Ok(())
+}
+
 /// Executes Hierarchical Fast-Island AllReduce:
-/// Phase 1: Intra-Island Reduce to Leader
+/// Phase 1: Parallel Intra-Island Reduce to Leader (concurrent across disjoint islands)
 /// Phase 2: Inter-Island Leader Ring AllReduce
-/// Phase 3: Intra-Island Broadcast from Leader
+/// Phase 3: Parallel Intra-Island Broadcast from Leader (concurrent across disjoint islands)
 pub(crate) fn hierarchical_allreduce(
     nodes: &[GpuNode],
     pipelines: &mut [Option<&mut ReducePipeline>],
@@ -554,7 +698,7 @@ pub(crate) fn hierarchical_allreduce(
         return Ok(());
     }
 
-    // Phase 1: Intra-Island Reduce to Leader
+    // Pre-ensure all intra-island channels & scratch slots before concurrent island scopes.
     for isl in islands {
         if isl.members.len() > 1 {
             let leader = isl.leader_rank as usize;
@@ -563,21 +707,14 @@ pub(crate) fn hierarchical_allreduce(
                 if member == leader {
                     continue;
                 }
-                transfer_edge_persistent(
-                    nodes,
-                    pipelines,
-                    channels,
-                    graph,
-                    member,
-                    leader,
-                    user_buffers[member],
-                    user_buffers[leader],
-                    total_elements,
-                    true,
-                )?;
+                prepare_island_edge(nodes, pipelines, channels, graph, member, leader, total_elements, true)?;
+                prepare_island_edge(nodes, pipelines, channels, graph, leader, member, total_elements, false)?;
             }
         }
     }
+
+    // Phase 1: Intra-Island Reduce to Leader (parallel across distinct islands)
+    run_island_phase_parallel(nodes, pipelines, channels, user_buffers, total_elements, islands, true)?;
 
     // Phase 2: Inter-Island Leader Optimal-Ring AllReduce
     let leaders: Vec<usize> = islands.iter().map(|isl| isl.leader_rank as usize).collect();
@@ -621,36 +758,14 @@ pub(crate) fn hierarchical_allreduce(
         )?;
     }
 
-    // Phase 3: Intra-Island Broadcast from Leader
-    for isl in islands {
-        if isl.members.len() > 1 {
-            let leader = isl.leader_rank as usize;
-            for &m in &isl.members {
-                let member = m as usize;
-                if member == leader {
-                    continue;
-                }
-                transfer_edge_persistent(
-                    nodes,
-                    pipelines,
-                    channels,
-                    graph,
-                    leader,
-                    member,
-                    user_buffers[leader],
-                    user_buffers[member],
-                    total_elements,
-                    false,
-                )?;
-            }
-        }
-    }
+    // Phase 3: Intra-Island Broadcast from Leader (parallel across distinct islands)
+    run_island_phase_parallel(nodes, pipelines, channels, user_buffers, total_elements, islands, false)?;
 
     Ok(())
 }
 
 /// Executes AllReduce across the collective using the selected algorithm
-/// (auto, ring, or hierarchical) based on `HC4J_COLLECTIVE_ALGO`.
+/// (auto, ring, or hierarchical) based on `HC4X_COLLECTIVE_ALGO` / `HC4J_COLLECTIVE_ALGO`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_allreduce(
     nodes: &[GpuNode],
@@ -666,9 +781,9 @@ pub(crate) fn execute_allreduce(
         return Ok(());
     }
 
-    let algo_var = std::env::var("HC4J_COLLECTIVE_ALGO")
+    let algo_var = crate::env_alias("HC4X_COLLECTIVE_ALGO", "HC4J_COLLECTIVE_ALGO")
         .map(|v| v.trim().to_ascii_lowercase())
-        .unwrap_or_else(|_| "auto".to_string());
+        .unwrap_or_else(|| "auto".to_string());
 
     let ring_order_usize: Vec<usize> = ring_order.iter().map(|&r| r as usize).collect();
 

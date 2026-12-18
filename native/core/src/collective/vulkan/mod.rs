@@ -143,9 +143,9 @@ impl VulkanP2pBackend {
             );
         }
 
-        let algo_var = std::env::var("HC4J_COLLECTIVE_ALGO")
+        let algo_var = crate::env_alias("HC4X_COLLECTIVE_ALGO", "HC4J_COLLECTIVE_ALGO")
             .map(|v| v.trim().to_ascii_lowercase())
-            .unwrap_or_else(|_| "auto".to_string());
+            .unwrap_or_else(|| "auto".to_string());
         let effective_algo = match algo_var.as_str() {
             "ring" => "ring",
             "hierarchical" => "hierarchical",

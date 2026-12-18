@@ -411,4 +411,55 @@ class NativeLoaderTest {
             assertTrue(Files.size(resolved) > 0);
         }
     }
+
+    @Test
+    @DisplayName("Stage 5: Pinned checksum cache lookup ignores rogue hash subdir and hits exact pinned hash")
+    void testStage5PinnedChecksumCacheLookup(@TempDir Path tempDir) throws IOException {
+        Platform platform = Platform.detect("Linux", "x86_64");
+        String version = NativeLoader.getVersion();
+        Path platformCache = tempDir.resolve(version).resolve(platform.classifier());
+
+        byte[] rogueBytes = "rogue-native-binary".getBytes(StandardCharsets.UTF_8);
+        String rogueSha = NativeLoader.sha256Hex(rogueBytes);
+        Path roguePath = platformCache.resolve(rogueSha).resolve(platform.libraryFileName());
+        Files.createDirectories(roguePath.getParent());
+        Files.write(roguePath, rogueBytes);
+
+        byte[] pinnedBytes = "pinned-genuine-native-binary".getBytes(StandardCharsets.UTF_8);
+        String pinnedSha = NativeLoader.sha256Hex(pinnedBytes);
+
+        MockClassLoader cl = new MockClassLoader();
+        String pinnedProps = platform.classifier() + "=" + pinnedSha + "\n";
+        cl.put(NativeLoader.PINNED_CHECKSUMS_RESOURCE, pinnedProps.getBytes(StandardCharsets.UTF_8));
+
+        // Unreachable URL: if pinned cache entry is absent, rogue subdir must NOT satisfy lookup
+        AtomicInteger requests = new AtomicInteger(0);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            requests.incrementAndGet();
+            exchange.sendResponseHeaders(404, 0);
+            exchange.close();
+        });
+        server.start();
+        try {
+            int port = server.getAddress().getPort();
+            String urlTemplate = "http://127.0.0.1:" + port + "/{version}/{classifier}/{filename}";
+            List<String> diag1 = new ArrayList<>();
+            assertThrows(UnsatisfiedLinkError.class, () ->
+                    NativeLoader.resolve(platform, cl, tempDir, null, urlTemplate, null, true, false, null, diag1));
+            assertEquals(1, requests.get(), "Must ignore rogue subdir and attempt download");
+
+            // Now place the exact pinned checksum binary in cache -> zero HTTP requests
+            Path pinnedPath = platformCache.resolve(pinnedSha).resolve(platform.libraryFileName());
+            Files.createDirectories(pinnedPath.getParent());
+            Files.write(pinnedPath, pinnedBytes);
+
+            List<String> diag2 = new ArrayList<>();
+            Path resolved = NativeLoader.resolve(platform, cl, tempDir, null, urlTemplate, null, true, false, null, diag2);
+            assertEquals(pinnedPath, resolved);
+            assertEquals(1, requests.get(), "Pinned cache hit must make 0 additional HTTP requests");
+        } finally {
+            server.stop(0);
+        }
+    }
 }

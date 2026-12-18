@@ -384,7 +384,9 @@ public final class NativeEngine {
             if (t instanceof Error err) throw err;
             throw new RuntimeException("HC4J VRAM Allocation Exception", t);
         }
-        if (id == 0) throw new OutOfMemoryError("Rust failed to allocate VRAM buffer.");
+        if (id == 0) {
+            throw new GpuOutOfMemoryException("allocVram: Rust failed to allocate " + totalElements + " elements in any tier");
+        }
         return id;
     }
 

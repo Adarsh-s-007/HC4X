@@ -262,6 +262,7 @@ public final class FusedExpr {
                 NativeEngine.checkStatus(status, "FusedExpr.eval");
                 return res;
             } catch (Throwable t) {
+                if (t instanceof Error e) throw e;
                 if (t instanceof RuntimeException re) throw re;
                 throw new RuntimeException("HC4J fused dispatch failed", t);
             }

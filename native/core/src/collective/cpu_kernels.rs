@@ -20,8 +20,6 @@ pub const CPU_ACT_SILU: i32 = 4;
 struct PoolJob {
     generation: u64,
     total_chunks: usize,
-    next_chunk: AtomicUsize,
-    finished_workers: AtomicUsize,
     active_workers: usize,
     ctx_ptr: usize,
     run_chunk: unsafe fn(usize, usize),
@@ -30,6 +28,8 @@ struct PoolJob {
 struct WorkerPool {
     submit_mutex: Mutex<()>,
     state: Mutex<PoolJob>,
+    next_chunk: AtomicUsize,
+    finished_workers: AtomicUsize,
     cv_work: Condvar,
     cv_done: Condvar,
     num_threads: usize,
@@ -49,44 +49,47 @@ fn global_pool() -> &'static WorkerPool {
             .unwrap_or(1)
             .clamp(1, 64);
 
-        let pool = WorkerPool {
+        WorkerPool {
             submit_mutex: Mutex::new(()),
             state: Mutex::new(PoolJob {
                 generation: 0,
                 total_chunks: 0,
-                next_chunk: AtomicUsize::new(0),
-                finished_workers: AtomicUsize::new(0),
                 active_workers: num_threads,
                 ctx_ptr: 0,
                 run_chunk: noop_chunk,
             }),
+            next_chunk: AtomicUsize::new(0),
+            finished_workers: AtomicUsize::new(0),
             cv_work: Condvar::new(),
             cv_done: Condvar::new(),
             num_threads,
-        };
-
-        // Leak a raw address? No—Workers can access `GLOBAL_POOL` once initialized!
-        pool
+        }
     })
 }
 
-static WORKERS_STARTED: OnceLock<()> = OnceLock::new();
+static SPAWNED_WORKERS: OnceLock<usize> = OnceLock::new();
 
-fn ensure_workers_started(pool: &WorkerPool) {
-    WORKERS_STARTED.get_or_init(|| {
+fn ensure_workers_started(pool: &WorkerPool) -> usize {
+    *SPAWNED_WORKERS.get_or_init(|| {
+        let mut spawned = 0usize;
         for _ in 1..pool.num_threads {
-            let _ = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("hc4x-cpu-worker".to_string())
-                .spawn(worker_loop);
+                .spawn(worker_loop)
+                .is_ok()
+            {
+                spawned += 1;
+            }
         }
-    });
+        spawned
+    })
 }
 
 fn worker_loop() {
     let pool = global_pool();
     let mut seen_gen = 0u64;
     loop {
-        let (total_chunks, active_workers, ctx_ptr, run_chunk, cur_gen) = {
+        let (total_chunks, active_workers, ctx_ptr, run_chunk) = {
             let mut guard = pool.state.lock().unwrap_or_else(|p| p.into_inner());
             while guard.generation == seen_gen {
                 guard = pool.cv_work.wait(guard).unwrap_or_else(|p| p.into_inner());
@@ -97,31 +100,28 @@ fn worker_loop() {
                 guard.active_workers,
                 guard.ctx_ptr,
                 guard.run_chunk,
-                seen_gen,
             )
         };
 
-        // Steal chunks until all are completed.
+        // Lock-free atomic chunk stealing without holding `pool.state`.
         loop {
-            let chunk = pool.state.lock().unwrap_or_else(|p| p.into_inner()).next_chunk.fetch_add(1, Ordering::Relaxed);
+            let chunk = pool.next_chunk.fetch_add(1, Ordering::Relaxed);
             if chunk >= total_chunks {
                 break;
             }
             unsafe { run_chunk(ctx_ptr, chunk) };
         }
 
-        let guard = pool.state.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.generation == cur_gen {
-            let prev = guard.finished_workers.fetch_add(1, Ordering::AcqRel);
-            if prev + 1 >= active_workers {
-                pool.cv_done.notify_all();
-            }
+        let prev = pool.finished_workers.fetch_add(1, Ordering::AcqRel);
+        if prev + 1 >= active_workers {
+            let _guard = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+            pool.cv_done.notify_all();
         }
     }
 }
 
 /// Executes `f(chunk_idx)` for `chunk_idx in 0..total_chunks` across CPU cores.
-/// Falls back inline when `total_chunks <= 1` or total estimated cost is small.
+/// Falls back inline when `total_chunks <= 1`, `run_parallel` is false, or worker spawning fails.
 fn parallel_chunks<F>(total_chunks: usize, run_parallel: bool, f: F)
 where
     F: Fn(usize) + Sync,
@@ -152,46 +152,46 @@ where
         return;
     };
 
-    ensure_workers_started(pool);
+    let spawned_threads = ensure_workers_started(pool);
+    if spawned_threads == 0 {
+        for c in 0..total_chunks {
+            f(c);
+        }
+        return;
+    }
+    let active_workers = 1 + spawned_threads;
 
     unsafe fn trampoline<F: Fn(usize) + Sync>(ctx: usize, chunk: usize) {
         let f_ref = unsafe { &*(ctx as *const F) };
         f_ref(chunk);
     }
 
-    let cur_gen: u64;
     let ctx_ptr = (&f as *const F) as usize;
+    pool.next_chunk.store(0, Ordering::Release);
+    pool.finished_workers.store(0, Ordering::Release);
     {
         let mut guard = pool.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.generation = guard.generation.wrapping_add(1);
-        cur_gen = guard.generation;
         guard.total_chunks = total_chunks;
-        guard.next_chunk.store(0, Ordering::Release);
-        guard.finished_workers.store(0, Ordering::Release);
-        guard.active_workers = pool.num_threads;
+        guard.active_workers = active_workers;
         guard.ctx_ptr = ctx_ptr;
         guard.run_chunk = trampoline::<F>;
         pool.cv_work.notify_all();
     }
 
-    // Calling thread executes chunks as worker 0.
+    // Calling thread steals chunks lock-free as worker 0.
     loop {
-        let chunk = pool
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .next_chunk
-            .fetch_add(1, Ordering::Relaxed);
+        let chunk = pool.next_chunk.fetch_add(1, Ordering::Relaxed);
         if chunk >= total_chunks {
             break;
         }
         f(chunk);
     }
 
-    let mut guard = pool.state.lock().unwrap_or_else(|p| p.into_inner());
-    let prev = guard.finished_workers.fetch_add(1, Ordering::AcqRel);
-    if prev + 1 < pool.num_threads {
-        while guard.generation == cur_gen && guard.finished_workers.load(Ordering::Acquire) < pool.num_threads {
+    let prev = pool.finished_workers.fetch_add(1, Ordering::AcqRel);
+    if prev + 1 < active_workers {
+        let mut guard = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+        while pool.finished_workers.load(Ordering::Acquire) < active_workers {
             guard = pool.cv_done.wait(guard).unwrap_or_else(|p| p.into_inner());
         }
     }
@@ -1176,5 +1176,18 @@ mod tests {
             return sign;
         }
         sign | ((unbiased as u16) << 10) | ((mant >> 13) as u16)
+    }
+
+    #[test]
+    fn parallel_chunks_lock_free_stealing_covers_every_index_across_rounds() {
+        for n in [0usize, 1, 7, 64, 513] {
+            let hits: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+            parallel_chunks(n, true, |idx| {
+                hits[idx].fetch_add(1, Ordering::Relaxed);
+            });
+            for (i, h) in hits.iter().enumerate() {
+                assert_eq!(h.load(Ordering::Relaxed), 1, "chunk {i} count mismatch for n={n}");
+            }
+        }
     }
 }

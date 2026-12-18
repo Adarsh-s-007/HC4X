@@ -114,8 +114,8 @@ impl UnifiedLlmRunner {
                     ));
                 }
                 Err(e) if requested == LlmBackend::VulkanFast => return Err(e),
-                Err(_) => {
-                    // `Auto` gracefully falls back to `wgpu` if a model uses an unsupported layout.
+                Err(err) => {
+                    eprintln!("[hc4x] vulkan-fast unavailable ({err}); falling back to wgpu");
                 }
             }
         }

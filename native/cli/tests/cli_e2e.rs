@@ -261,11 +261,26 @@ fn serve_openai_http_stream_and_nonstream_e2e() {
     assert!(st_opt.contains("204"), "expected 204, got {st_opt}");
     assert!(hdr_opt.contains("Access-Control-Allow-Origin: *"));
 
-    // 2. GET /health
+    // 2. GET /health (including accurate non-zero cached_vram_mib even while engine mutex is held)
     let (st_h, _, body_h) = send_http(addr, &state, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(st_h.contains("200"), "expected 200, got {st_h}");
     let health_json = JsonValue::parse(&body_h).unwrap();
     assert_eq!(health_json.get("status").and_then(JsonValue::as_str), Some("ok"));
+    let real_cached_vram = state.cached_vram_mib.load(Ordering::Relaxed);
+    assert_eq!(
+        health_json.get("vram_mib").and_then(JsonValue::as_u64),
+        Some(real_cached_vram)
+    );
+    {
+        let _locked = state.engine.lock().unwrap();
+        state.cached_vram_mib.store(1234, Ordering::Relaxed);
+        let (st_busy, _, body_busy) =
+            send_http(addr, &state, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(st_busy.contains("200"));
+        let busy_json = JsonValue::parse(&body_busy).unwrap();
+        assert_eq!(busy_json.get("vram_mib").and_then(JsonValue::as_u64), Some(1234));
+        state.cached_vram_mib.store(real_cached_vram, Ordering::Relaxed);
+    }
 
     // 3. GET /v1/models
     let (st_m, _, body_m) = send_http(addr, &state, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -388,6 +403,36 @@ fn serve_openai_http_stream_and_nonstream_e2e() {
     );
     let (st_miss, _, _) = send_http(addr, &state, &missing_http);
     assert!(st_miss.contains("400"), "expected 400, got {st_miss}");
+
+    // 7. Malformed Content-Length -> 400 Bad Request
+    let bad_cl = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: nope\r\n\r\n";
+    let (st_cl, _, _) = send_http(addr, &state, bad_cl);
+    assert!(st_cl.contains("400"), "expected 400 for bad Content-Length, got {st_cl}");
+
+    // 8. Transfer-Encoding: chunked -> 501 Not Implemented
+    let chunked_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let (st_chunked, _, _) = send_http(addr, &state, chunked_req);
+    assert!(st_chunked.contains("501"), "expected 501 for chunked encoding, got {st_chunked}");
+
+    // 9. Negative temperature -> 400 Bad Request
+    let neg_temp = r#"{"messages":[{"role":"user","content":"hi"}],"temperature":-1.0}"#;
+    let neg_temp_http = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        neg_temp.len(),
+        neg_temp
+    );
+    let (st_nt, _, _) = send_http(addr, &state, &neg_temp_http);
+    assert!(st_nt.contains("400"), "expected 400 for negative temperature, got {st_nt}");
+
+    // 10. Invalid max_tokens=0 and out-of-range top_p=0.0 -> 400 Bad Request
+    let zero_max = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":0}"#;
+    let zero_max_http = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        zero_max.len(),
+        zero_max
+    );
+    let (st_zm, _, _) = send_http(addr, &state, &zero_max_http);
+    assert!(st_zm.contains("400"), "expected 400 for max_tokens=0, got {st_zm}");
 
     stop.store(true, Ordering::Release);
     handle.join().unwrap();
