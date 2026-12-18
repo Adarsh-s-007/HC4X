@@ -25,7 +25,7 @@ import hc4j.internal.layout.ValidUtil;
 import java.util.Objects;
 
 /**
- * Dispatcher for GPU elementwise type conversions ({@code f32 <-> i32}, {@code f32 <-> f16}, and {@code i32 <-> f16}).
+ * Dispatcher for GPU elementwise type conversions, including packed {@code f16} and {@code bf16}.
  */
 public final class CastOps {
 
@@ -59,6 +59,10 @@ public final class CastOps {
 
             DType srcType = eff.getDType();
             if (srcType == targetDType) {
+                if (srcType == DType.f16 || srcType == DType.bf16) {
+                    NativeEngine.copyPacked(access.getVramId(eff), access.getVramId(res), eff.getSize());
+                    return res;
+                }
                 NativeEngine.copyStrided(
                         access.getVramId(eff), access.getVramId(res),
                         access.elementOffset(eff), eff.dim(),
@@ -79,8 +83,22 @@ public final class CastOps {
                 NativeEngine.checkStatus(status, "CastOps.cast(f16->f32)");
                 return res;
             }
+            if (srcType == DType.f32 && targetDType == DType.bf16) {
+                int status = NativeBindings.dispatchCastF32ToBF16(
+                        access.getVramId(eff), access.getVramId(res), eff.getSize());
+                NativeEngine.checkStatus(status, "CastOps.cast(f32->bf16)");
+                return res;
+            }
+            if (srcType == DType.bf16 && targetDType == DType.f32) {
+                int status = NativeBindings.dispatchCastBF16ToF32(
+                        access.getVramId(eff), access.getVramId(res), eff.getSize());
+                NativeEngine.checkStatus(status, "CastOps.cast(bf16->f32)");
+                return res;
+            }
             if ((srcType == DType.i32 && targetDType == DType.f16)
-                    || (srcType == DType.f16 && targetDType == DType.i32)) {
+                    || (srcType == DType.f16 && targetDType == DType.i32)
+                    || (srcType == DType.i32 && targetDType == DType.bf16)
+                    || (srcType == DType.bf16 && targetDType == DType.i32)) {
                 try (Tensor f32Temp = eff.cast(DType.f32)) {
                     return cast(f32Temp, targetDType, res);
                 }

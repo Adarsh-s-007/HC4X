@@ -460,6 +460,19 @@ impl VulkanFastRunner {
         max_seq_len: usize,
         kv_dtype: DType,
     ) -> Hc4jResult<(Self, Tokenizer, ChatTemplate)> {
+        match target_float_dtype {
+            DType::F16 | DType::F32 => {}
+            DType::BF16 => {
+                return Err(Hc4jError::Unsupported(
+                    "BF16 weight storage currently requires the wgpu backend",
+                ));
+            }
+            DType::I32 => {
+                return Err(Hc4jError::InvalidParam(
+                    "target_float_dtype must be F32, F16, or BF16",
+                ));
+            }
+        }
         let mut dev = VulkanFastDevice::new()?;
         let p = path.as_ref();
         let is_hf = p.is_dir()
@@ -625,6 +638,7 @@ impl VulkanFastRunner {
             DType::F16 if config.head_dim.is_multiple_of(2) => DType::F16,
             DType::F16 | DType::F32 => DType::F32,
             DType::I32 => return Err(Hc4jError::InvalidParam("KV cache dtype must be F16 or F32")),
+            DType::BF16 => return Err(Hc4jError::InvalidParam("BF16 KV caches are not supported yet")),
         };
         let cap = max_seq_len.max(1).min(config.max_position_embeddings.max(1));
 

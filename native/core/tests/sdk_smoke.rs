@@ -44,12 +44,20 @@ fn sdk_end_to_end_smoke_test() {
     let w_f16 = w_f32.to_f16().expect("to_f16");
     assert_eq!(w_f16.dtype(), DType::F16);
 
+    let w_bf16 = w_f32.to_bf16().expect("to_bf16");
+    assert_eq!(w_bf16.dtype(), DType::BF16);
+    assert_eq!(w_bf16.to_f32_vec().expect("download bf16"), w_f32.to_f32_vec().unwrap());
+
     let y = Linalg::matmul_transposed_b(&a, &w_f16).expect("f32 x f16 matmul");
     assert_eq!(y.shape(), &[2, 4]);
     let y_host = y.to_f32_vec().expect("download y");
     let expected = [1.0, 2.0, 3.0, 6.0, 4.0, 5.0, 6.0, 15.0];
     for (g, w) in y_host.iter().zip(expected) {
         assert!((g - w).abs() < 1e-2, "matmul got {g} want {w}");
+    }
+    let y_bf16 = Linalg::matmul_transposed_b(&a, &w_bf16).expect("f32 x bf16 matmul");
+    for (got, want) in y_bf16.to_f32_vec().expect("download bf16 matmul").iter().zip(expected) {
+        assert!((got - want).abs() < 1e-2, "bf16 matmul got {got} want {want}");
     }
 
     // 3. Nn: RMSNorm -> Softmax

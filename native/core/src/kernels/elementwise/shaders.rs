@@ -180,3 +180,25 @@ fn main(
 }
 "#;
 
+/// Copies packed 16-bit elements as complete 32-bit words.
+pub const COPY_PACKED_WGSL: &str = r#"
+struct CopyPackedDims {
+    params: vec4<u32>,
+}
+
+@group(0) @binding(0) var<storage, read_write> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@group(0) @binding(2) var<uniform> dims: CopyPackedDims;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let tid = gid.x + gid.y * (nwg.x * 256u);
+    if (tid < dims.params.x) {
+        out[tid] = src[tid];
+    }
+}
+"#;
+

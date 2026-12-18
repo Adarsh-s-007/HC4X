@@ -478,6 +478,21 @@ impl GgufFile {
             _ => self.load_f32_tensor(name)?.to_f16(),
         }
     }
+
+    /// Loads any supported GGUF tensor as a packed `BF16` GPU [`Tensor`].
+    pub fn load_bf16_tensor(&self, name: &str) -> Hc4jResult<Tensor> {
+        let info = self.tensors.get(name).ok_or(Hc4jError::NotFound)?;
+        let shape = logical_shape_usize(&info.logical_shape)?;
+        match info.ggml_type {
+            GgmlType::BF16 => {
+                let bytes = self.read_tensor_bytes(name)?;
+                let tensor = Tensor::uninit(&shape, DType::BF16)?;
+                memory::write_bytes(tensor.id(), &bytes)?;
+                Ok(tensor)
+            }
+            _ => self.load_f32_tensor(name)?.to_bf16(),
+        }
+    }
 }
 
 struct PendingTensor {

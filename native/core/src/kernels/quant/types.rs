@@ -503,6 +503,20 @@ mod tests {
     }
 
     #[test]
+    fn bf16_rounding_and_nan_preservation() {
+        assert_eq!(f32_to_bf16_bits(1.0), 0x3F80);
+        assert_eq!(f32_to_bf16_bits(-2.0), 0xC000);
+        assert_eq!(bf16_bits_to_f32(0x3F80), 1.0);
+        assert_eq!(f32_to_bf16_bits(f32::from_bits(0x7F80_0001)) & 0x7F80, 0x7F80);
+        assert_ne!(f32_to_bf16_bits(f32::from_bits(0x7F80_0001)) & 0x007F, 0);
+
+        let tie_even = f32::from_bits(0x3F80_8000);
+        let tie_odd = f32::from_bits(0x3F81_8000);
+        assert_eq!(f32_to_bf16_bits(tie_even), 0x3F80);
+        assert_eq!(f32_to_bf16_bits(tie_odd), 0x3F82);
+    }
+
+    #[test]
     fn quant_type_metadata_and_validation() {
         assert_eq!(QuantType::Q4_0.block_size(), 32);
         assert_eq!(QuantType::Q4_0.block_bytes(), 18);

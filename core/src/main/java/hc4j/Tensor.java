@@ -48,7 +48,7 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * A VRAM-resident multi-dimensional array of 32-bit floats or integers supporting zero-copy strided views,
+ * A VRAM-resident multi-dimensional array of 32-bit floats/integers or packed 16-bit floats supporting zero-copy strided views,
  * automatic broadcasting, in-place ops, and Panama Foreign Function &amp; Memory (FFM) interop.
  */
 public class Tensor implements AutoCloseable {
@@ -148,7 +148,7 @@ public class Tensor implements AutoCloseable {
         Objects.requireNonNull(dtype, "dtype");
         ValidUtil.requireValidShape(shape);
         long totalSize = computeSize(shape);
-        long vramId = (dtype == DType.f16)
+        long vramId = isPackedFloat(dtype)
                 ? NativeEngine.allocVramBytes(Math.multiplyExact(totalSize, 2L), true)
                 : NativeEngine.allocVram(totalSize);
         VramHandle h = new VramHandle(vramId);
@@ -169,6 +169,10 @@ public class Tensor implements AutoCloseable {
             return full(1.0f, shape);
         } else if (dtype == DType.i32) {
             return full(1, shape);
+        } else if (dtype == DType.bf16) {
+            try (Tensor f32 = full(1.0f, shape)) {
+                return f32.cast(DType.bf16);
+            }
         } else {
             throw new IllegalArgumentException("Unsupported dtype: " + dtype);
         }
@@ -185,7 +189,7 @@ public class Tensor implements AutoCloseable {
         Objects.requireNonNull(dtype, "dtype");
         ValidUtil.requireValidShape(shape);
         long totalSize = computeSize(shape);
-        long vramId = (dtype == DType.f16)
+        long vramId = isPackedFloat(dtype)
                 ? NativeEngine.allocVramBytes(Math.multiplyExact(totalSize, 2L), false)
                 : NativeEngine.allocVramUninit(totalSize);
         VramHandle h = new VramHandle(vramId);
@@ -365,6 +369,12 @@ public class Tensor implements AutoCloseable {
                 data[i * cols + i] = 1;
             }
             return fromArray(data, rows, cols);
+        } else if (dtype == DType.bf16) {
+            short[] data = new short[total];
+            for (int i = 0; i < min; i++) {
+                data[i * cols + i] = (short) 0x3f80;
+            }
+            return fromBFloatBits(data, rows, cols);
         } else {
             throw new IllegalArgumentException("Unsupported dtype: " + dtype);
         }
@@ -433,12 +443,12 @@ public class Tensor implements AutoCloseable {
             throw new IllegalArgumentException("Segment byteSize " + source.byteSize() + " is too small for "
                     + totalElements + " elements of " + dtype + " (requires " + minBytes + " bytes)");
         }
-        long vramId = (dtype == DType.f16)
+        long vramId = isPackedFloat(dtype)
                 ? NativeEngine.allocVramBytes(minBytes, false)
                 : NativeEngine.allocVramUninit(totalElements);
         VramHandle h = new VramHandle(vramId);
         try {
-            if (dtype == DType.f16) {
+            if (isPackedFloat(dtype)) {
                 NativeEngine.writeVramBytesSegment(vramId, source, minBytes);
             } else {
                 NativeEngine.writeVramSegment(vramId, source, totalElements);
@@ -474,6 +484,29 @@ public class Tensor implements AutoCloseable {
     }
 
     /**
+     * Creates a bfloat16 tensor from raw IEEE 754 bfloat16 bits.
+     *
+     * @param bits  raw bfloat16 bit values
+     * @param shape tensor shape
+     * @return uploaded bf16 tensor
+     */
+    public static Tensor fromBFloatBits(short[] bits, int... shape) {
+        Objects.requireNonNull(bits, "bits");
+        long totalSize = checkLength(bits.length, shape);
+        long byteSize = Math.multiplyExact(totalSize, 2L);
+        long vramId = NativeEngine.allocVramBytes(byteSize, false);
+        VramHandle h = new VramHandle(vramId);
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment hostSegment = arena.allocateFrom(ValueLayout.JAVA_SHORT, bits);
+            NativeEngine.writeVramBytesSegment(vramId, hostSegment, byteSize);
+        } catch (RuntimeException | Error e) {
+            h.release();
+            throw e;
+        }
+        return new Tensor(DType.bf16, shape, computeContiguousStrides(shape), 0L, h);
+    }
+
+    /**
      * Downloads an f16 tensor into a host array of raw half-precision float bits.
      *
      * @return short array of raw f16 bits
@@ -498,11 +531,46 @@ public class Tensor implements AutoCloseable {
     }
 
     /**
+     * Downloads a bf16 tensor into a host array of raw bfloat16 bits.
+     *
+     * @return short array of raw bf16 bits
+     * @throws IllegalStateException if this tensor is not bf16
+     */
+    public short[] toBFloatBitsArray() {
+        ensureOpen();
+        if (dtype != DType.bf16) {
+            throw new IllegalStateException("toBFloatBitsArray is only supported for bf16 tensors, got " + dtype);
+        }
+        if (size > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Tensor size exceeds Integer.MAX_VALUE: " + size);
+        }
+        int len = (int) size;
+        short[] result = new short[len];
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment hostSegment = arena.allocate(ValueLayout.JAVA_SHORT, len);
+            copyTo(hostSegment);
+            MemorySegment.copy(hostSegment, ValueLayout.JAVA_SHORT, 0L, result, 0, len);
+        }
+        return result;
+    }
+
+    /**
      * Converts this f16 tensor to f32 on the GPU and downloads it to a host float array.
      *
      * @return float array of tensor values
      */
     public float[] toFloatArrayFromF16() {
+        try (Tensor f32 = cast(DType.f32)) {
+            return f32.toFloatArray();
+        }
+    }
+
+    /**
+     * Converts this bf16 tensor to f32 on the GPU and downloads it to a host float array.
+     *
+     * @return float array of tensor values
+     */
+    public float[] toFloatArrayFromBF16() {
         try (Tensor f32 = cast(DType.f32)) {
             return f32.toFloatArray();
         }
@@ -530,7 +598,7 @@ public class Tensor implements AutoCloseable {
                     + " is too small for " + size + " elements (requires " + minBytes + " bytes)");
         }
         if (isContiguous() && elementOffset == 0L) {
-            if (dtype == DType.f16) {
+            if (isPackedFloat(dtype)) {
                 NativeEngine.downloadVramBytesSegment(handle.vramId(), destination, minBytes);
             } else {
                 NativeEngine.downloadVramSegment(handle.vramId(), destination, size);
@@ -559,10 +627,20 @@ public class Tensor implements AutoCloseable {
             throw new IllegalArgumentException("Source segment byteSize " + source.byteSize()
                     + " is too small for " + size + " elements (requires " + minBytes + " bytes)");
         }
-        if (dtype == DType.f16) {
+        if (isPackedFloat(dtype)) {
             NativeEngine.writeVramBytesSegment(handle.vramId(), source, minBytes);
         } else {
             NativeEngine.writeVramSegment(handle.vramId(), source, size);
+        }
+    }
+
+    private static boolean isPackedFloat(DType dtype) {
+        return dtype == DType.f16 || dtype == DType.bf16;
+    }
+
+    private void requirePackedMaterializationSupported() {
+        if (isPackedFloat(dtype)) {
+            throw new UnsupportedOperationException("Materializing strided f16/bf16 tensors is not supported");
         }
     }
 
@@ -685,6 +763,7 @@ public class Tensor implements AutoCloseable {
     /**
      * Returns a contiguous copy or view of this tensor.
      * If this tensor is already contiguous with zero offset, returns a retained zero-copy view.
+     * Non-contiguous or offset packed f16/bf16 tensors cannot be materialized.
      *
      * @return contiguous tensor
      */
@@ -694,6 +773,7 @@ public class Tensor implements AutoCloseable {
             handle.retain();
             return new Tensor(dtype, shape, strides, 0L, handle);
         }
+        requirePackedMaterializationSupported();
         Tensor res = empty(dtype, shape);
         try {
             NativeEngine.copyStrided(handle.vramId(), res.handle.vramId(), elementOffset, dim(), shape, strides, size);
@@ -711,6 +791,17 @@ public class Tensor implements AutoCloseable {
      */
     public Tensor copy() {
         ensureOpen();
+        if (isPackedFloat(dtype)) {
+            requirePackedMaterializationSupported();
+            Tensor res = empty(dtype, shape);
+            try {
+                NativeEngine.copyPacked(handle.vramId(), res.handle.vramId(), size);
+                return res;
+            } catch (RuntimeException | Error e) {
+                res.close();
+                throw e;
+            }
+        }
         Tensor res = empty(dtype, shape);
         try {
             NativeEngine.copyStrided(handle.vramId(), res.handle.vramId(), elementOffset, dim(), shape, strides, size);
@@ -735,6 +826,7 @@ public class Tensor implements AutoCloseable {
             handle.retain();
             return new Tensor(dtype, resolvedShape, computeContiguousStrides(resolvedShape), elementOffset, handle);
         }
+        requirePackedMaterializationSupported();
         Tensor res = empty(dtype, resolvedShape);
         try {
             NativeEngine.copyStrided(handle.vramId(), res.handle.vramId(), elementOffset, dim(), shape, strides, size);
@@ -2425,8 +2517,13 @@ public class Tensor implements AutoCloseable {
     public Tensor matmul(Tensor other) {
         ensureOpen();
         ValidUtil.requireOperandF32("matmul", dtype);
-        if (other.getDType() != DType.f32 && other.getDType() != DType.f16) {
-            throw new IllegalArgumentException("matmul right operand must be f32 or f16, got " + other.getDType());
+        if (other.getDType() != DType.f32 && other.getDType() != DType.f16 && other.getDType() != DType.bf16) {
+            throw new IllegalArgumentException("matmul right operand must be f32, f16, or bf16, got " + other.getDType());
+        }
+        if (other.getDType() == DType.bf16) {
+            try (Tensor bF32 = other.cast(DType.f32)) {
+                return matmul(bF32);
+            }
         }
         int[] outShape;
         if (this.dim() <= 2 && other.dim() <= 2) {
@@ -2454,6 +2551,11 @@ public class Tensor implements AutoCloseable {
      */
     public Tensor matmul(Tensor other, Tensor res) {
         ensureOpen();
+        if (other.getDType() == DType.bf16) {
+            try (Tensor bF32 = other.cast(DType.f32)) {
+                return matmul(bF32, res);
+            }
+        }
         if (this.dim() <= 2 && other.dim() <= 2) {
             return MatmulOps.matmul(this, other, res, false, false);
         } else {

@@ -83,6 +83,11 @@ impl UnifiedLlmRunner {
         distributed_ranks: Option<u32>,
     ) -> Hc4jResult<(Self, Tokenizer, ChatTemplate, String, String)> {
         let path_ref = path.as_ref();
+        if requested == LlmBackend::VulkanFast && target_dtype == DType::BF16 {
+            return Err(Hc4jError::Unsupported(
+                "BF16 weight storage currently requires the wgpu backend",
+            ));
+        }
         if distributed_ranks.is_some() && requested == LlmBackend::VulkanFast {
             return Err(Hc4jError::InvalidParam(
                 "--distributed currently requires --backend wgpu (or auto)",
@@ -90,6 +95,7 @@ impl UnifiedLlmRunner {
         }
 
         let try_vulkan_fast = distributed_ranks.is_none()
+            && target_dtype != DType::BF16
             && matches!(requested, LlmBackend::Auto | LlmBackend::VulkanFast)
             && hc4rs::vulkan_fast::is_available();
 
@@ -247,7 +253,7 @@ pub struct Model {
 
 impl Model {
     /// Loads a model from a `.gguf` file, a `.safetensors` file, an index JSON, or a HuggingFace model directory.
-    /// HF float checkpoints default to `F16` weights on GPU (`DType::F16`).
+    /// Floating-point checkpoint weights default to packed `F16`; `F32` and `BF16` are also supported.
     pub fn load(path: impl AsRef<Path>) -> Hc4jResult<Self> {
         Self::load_with_dtype(path, DType::F16)
     }
@@ -288,7 +294,7 @@ impl Model {
         } else {
             let gguf = GgufFile::open(p)?;
             let config = ModelConfig::from_gguf(&gguf)?;
-            let weights = ModelWeights::from_gguf(&gguf, &config)?;
+            let weights = ModelWeights::from_gguf_with_dtype(&gguf, &config, target_dtype)?;
             let mut tokenizer = Tokenizer::from_gguf(&gguf)?;
             if tokenizer.bos_token_id.is_none() {
                 tokenizer.bos_token_id = config.bos_token_id;
