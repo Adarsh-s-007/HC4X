@@ -731,7 +731,7 @@ impl VulkanFastDevice {
             self.pipelines.ensure_pipeline(name, 4, "main", &spv)?;
         }
 
-        }
+        
 
         Ok(())
     }
