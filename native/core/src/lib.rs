@@ -1451,6 +1451,34 @@ impl Nn {
         )
     }
 
+    /// Appends `F32` values into a packed `DType::BF16` VRAM KV cache.
+    pub fn kv_cache_append_bf16(cache: &Tensor, new_values: &Tensor, pos_offset: u32) -> Hc4jResult<()> {
+        if cache.dtype != DType::BF16 || new_values.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam(
+                "kv_cache_append_bf16 expects BF16 cache and F32 new_values",
+            ));
+        }
+        if !cache.is_contiguous() || cache.offset != 0 {
+            return Err(Hc4jError::InvalidParam("kv_cache_append_bf16 cache must be contiguous zero-offset"));
+        }
+        let en = new_values.contiguous()?;
+        if cache.shape.len() != 3 || en.shape.len() != 3 {
+            return Err(Hc4jError::InvalidParam("kv_cache_append_bf16 expects 3-D cache and new_values"));
+        }
+        if en.shape[1] != cache.shape[0] || en.shape[2] != cache.shape[2] {
+            return Err(Hc4jError::InvalidParam("kv_cache_append_bf16 shape mismatch"));
+        }
+        kernels::nn::run_kv_cache_append_bf16(
+            en.id(),
+            cache.id(),
+            u32::try_from(cache.shape[0]).map_err(|_| Hc4jError::InvalidParam("kv_heads exceeds u32"))?,
+            u32::try_from(cache.shape[1]).map_err(|_| Hc4jError::InvalidParam("max_seq_len exceeds u32"))?,
+            u32::try_from(cache.shape[2]).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?,
+            u32::try_from(en.shape[0]).map_err(|_| Hc4jError::InvalidParam("seq_len exceeds u32"))?,
+            pos_offset,
+        )
+    }
+
     /// Unpacks `[0..num_kv_heads, start_pos..start_pos + len, 0..head_dim]` from a packed
     /// `DType::F16` KV cache into a contiguous `DType::F32` `[num_kv_heads, len, head_dim]` tensor.
     pub fn kv_cache_unpack_f16(cache: &Tensor, start_pos: u32, len: u32) -> Hc4jResult<Tensor> {
@@ -1464,6 +1492,29 @@ impl Nn {
         let head_dim = u32::try_from(cache.shape[2]).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?;
         let out = Tensor::uninit(&[cache.shape[0], len as usize, cache.shape[2]], DType::F32)?;
         kernels::nn::run_kv_cache_unpack_f16(
+            cache.id(),
+            out.id(),
+            num_kv_heads,
+            max_seq_len,
+            head_dim,
+            start_pos,
+            len,
+        )?;
+        Ok(out)
+    }
+
+    /// Unpacks a packed `DType::BF16` KV cache range into contiguous `DType::F32`.
+    pub fn kv_cache_unpack_bf16(cache: &Tensor, start_pos: u32, len: u32) -> Hc4jResult<Tensor> {
+        if cache.dtype != DType::BF16 || !cache.is_contiguous() || cache.offset != 0 || cache.shape.len() != 3 {
+            return Err(Hc4jError::InvalidParam(
+                "kv_cache_unpack_bf16 expects a contiguous zero-offset 3-D BF16 cache",
+            ));
+        }
+        let num_kv_heads = u32::try_from(cache.shape[0]).map_err(|_| Hc4jError::InvalidParam("kv_heads exceeds u32"))?;
+        let max_seq_len = u32::try_from(cache.shape[1]).map_err(|_| Hc4jError::InvalidParam("max_seq_len exceeds u32"))?;
+        let head_dim = u32::try_from(cache.shape[2]).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?;
+        let out = Tensor::uninit(&[cache.shape[0], len as usize, cache.shape[2]], DType::F32)?;
+        kernels::nn::run_kv_cache_unpack_bf16(
             cache.id(),
             out.id(),
             num_kv_heads,
@@ -1569,6 +1620,54 @@ impl Nn {
         Ok(out)
     }
 
+    /// Fused decode attention reading directly from packed BF16 KV caches.
+    pub fn fused_gqa_decode_attn_bf16_kv(
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        total_len: u32,
+        scale: f32,
+    ) -> Hc4jResult<Tensor> {
+        if q.dtype != DType::F32 || k_cache.dtype != DType::BF16 || v_cache.dtype != DType::BF16 {
+            return Err(Hc4jError::InvalidParam(
+                "fused_gqa_decode_attn_bf16_kv expects F32 q and BF16 KV caches",
+            ));
+        }
+        if !k_cache.is_contiguous() || k_cache.offset != 0 || !v_cache.is_contiguous() || v_cache.offset != 0 {
+            return Err(Hc4jError::InvalidParam("KV caches must be contiguous zero-offset"));
+        }
+        if k_cache.shape.len() != 3 || k_cache.shape != v_cache.shape {
+            return Err(Hc4jError::InvalidParam("KV caches must have matching 3-D shapes"));
+        }
+        let eq = q.contiguous()?;
+        let (num_heads, head_dim, out_shape) = match *eq.shape.as_slice() {
+            [1, h, d] => (h, d, vec![1, h * d]),
+            [h, d] => (h, d, vec![h, d]),
+            _ => {
+                return Err(Hc4jError::InvalidParam(
+                    "fused_gqa_decode_attn_bf16_kv q must be [1, num_heads, head_dim] or [num_heads, head_dim]",
+                ));
+            }
+        };
+        if head_dim != k_cache.shape[2] {
+            return Err(Hc4jError::InvalidParam("fused_gqa_decode_attn_bf16_kv head_dim mismatch"));
+        }
+        let out = Tensor::uninit(&out_shape, DType::F32)?;
+        kernels::nn::run_gqa_decode_attn_bf16_kv(
+            eq.id(),
+            k_cache.id(),
+            v_cache.id(),
+            out.id(),
+            u32::try_from(num_heads).map_err(|_| Hc4jError::InvalidParam("num_heads exceeds u32"))?,
+            u32::try_from(k_cache.shape[0]).map_err(|_| Hc4jError::InvalidParam("kv_heads exceeds u32"))?,
+            u32::try_from(k_cache.shape[1]).map_err(|_| Hc4jError::InvalidParam("max_seq_len exceeds u32"))?,
+            total_len,
+            u32::try_from(head_dim).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?,
+            scale.to_bits(),
+        )?;
+        Ok(out)
+    }
+
     /// Fused FlashAttention Prefill (or sliding-window / softcap attention) reading
     /// directly from `F32` or packed `F16` VRAM KV caches `[num_kv_heads, max_seq_len, head_dim]`.
     #[allow(clippy::too_many_arguments)]
@@ -1585,12 +1684,13 @@ impl Nn {
         if q.dtype != DType::F32 {
             return Err(Hc4jError::InvalidParam("flash_prefill_attn requires F32 q"));
         }
-        let kv_is_f16 = match (k_cache.dtype, v_cache.dtype) {
-            (DType::F32, DType::F32) => false,
-            (DType::F16, DType::F16) => true,
+        let (kv_is_f16, kv_is_bf16) = match (k_cache.dtype, v_cache.dtype) {
+            (DType::F32, DType::F32) => (false, false),
+            (DType::F16, DType::F16) => (true, false),
+            (DType::BF16, DType::BF16) => (false, true),
             _ => {
                 return Err(Hc4jError::InvalidParam(
-                    "flash_prefill_attn KV caches must both be F32 or both be F16",
+                    "flash_prefill_attn KV caches must both have the same F32, F16, or BF16 dtype",
                 ));
             }
         };
@@ -1629,6 +1729,7 @@ impl Nn {
             sliding_window,
             softcap,
             kv_is_f16,
+            kv_is_bf16,
         )?;
         Ok(out)
     }

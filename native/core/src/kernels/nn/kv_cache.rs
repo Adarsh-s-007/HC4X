@@ -96,6 +96,16 @@ fn f32_to_f16_bits(val: f32) -> u32 {
     return sign + (new_exp << 10u) + half_mant + round_up;
 }
 
+fn f32_to_bf16_bits(val: f32) -> u32 {
+    let bits = bitcast<u32>(val);
+    let abs_bits = bits & 0x7FFFFFFFu;
+    if (abs_bits > 0x7F800000u) {
+        return ((bits >> 16u) & 0x8000u) | 0x7FC0u;
+    }
+    let lsb = (bits >> 16u) & 1u;
+    return ((bits + 0x7FFFu + lsb) >> 16u) & 0xFFFFu;
+}
+
 @compute @workgroup_size(256)
 fn main(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -107,6 +117,7 @@ fn main(
     let half_dim = p.params0.z >> 1u;
     let pos_offset = p.params1.x;
     let total_pairs = p.params1.y;
+    let is_bf16 = p.params1.z != 0u;
 
     if (tid >= total_pairs) { return; }
 
@@ -115,8 +126,8 @@ fn main(
     let h = tmp % num_kv_heads;
     let s = tmp / num_kv_heads;
     let src_base = ((s * num_kv_heads + h) * (half_dim * 2u)) + 2u * p_idx;
-    let b0 = f32_to_f16_bits(SRC[src_base]);
-    let b1 = f32_to_f16_bits(SRC[src_base + 1u]);
+    let b0 = select(f32_to_f16_bits(SRC[src_base]), f32_to_bf16_bits(SRC[src_base]), is_bf16);
+    let b1 = select(f32_to_f16_bits(SRC[src_base + 1u]), f32_to_bf16_bits(SRC[src_base + 1u]), is_bf16);
     let dst = (h * max_seq_len + (pos_offset + s)) * half_dim + p_idx;
     CACHE_F16[dst] = b0 | (b1 << 16u);
 }
@@ -149,6 +160,13 @@ fn f16_bits_to_f32(bits: u32) -> f32 {
     return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
 }
 
+fn packed16_bits_to_f32(bits: u32, is_bf16: bool) -> f32 {
+    if (is_bf16) {
+        return bitcast<f32>((bits & 0xFFFFu) << 16u);
+    }
+    return f16_bits_to_f32(bits);
+}
+
 @compute @workgroup_size(256)
 fn main(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -160,6 +178,7 @@ fn main(
     let slice_len = p.params0.w;
     let start_pos = p.params1.x;
     let total_pairs = p.params1.y;
+    let is_bf16 = p.params1.z != 0u;
 
     if (tid >= total_pairs) { return; }
 
@@ -170,8 +189,8 @@ fn main(
     let src = (h * max_seq_len + (start_pos + s)) * half_dim + p_idx;
     let packed = CACHE_F16[src];
     let dst_base = tid * 2u;
-    OUT[dst_base] = f16_bits_to_f32(packed & 0xFFFFu);
-    OUT[dst_base + 1u] = f16_bits_to_f32(packed >> 16u);
+    OUT[dst_base] = packed16_bits_to_f32(packed & 0xFFFFu, is_bf16);
+    OUT[dst_base + 1u] = packed16_bits_to_f32(packed >> 16u, is_bf16);
 }
 "#;
 
@@ -274,6 +293,32 @@ pub fn run_kv_cache_append_f16(
     seq_len: u32,
     pos_offset: u32,
 ) -> Hc4jResult<()> {
+    run_kv_cache_append_packed16(id_src, id_cache, num_kv_heads, max_seq_len, head_dim, seq_len, pos_offset, false)
+}
+
+pub fn run_kv_cache_append_bf16(
+    id_src: TensorId,
+    id_cache: TensorId,
+    num_kv_heads: u32,
+    max_seq_len: u32,
+    head_dim: u32,
+    seq_len: u32,
+    pos_offset: u32,
+) -> Hc4jResult<()> {
+    run_kv_cache_append_packed16(id_src, id_cache, num_kv_heads, max_seq_len, head_dim, seq_len, pos_offset, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_kv_cache_append_packed16(
+    id_src: TensorId,
+    id_cache: TensorId,
+    num_kv_heads: u32,
+    max_seq_len: u32,
+    head_dim: u32,
+    seq_len: u32,
+    pos_offset: u32,
+    is_bf16: bool,
+) -> Hc4jResult<()> {
     if num_kv_heads == 0 || max_seq_len == 0 || head_dim == 0 || seq_len == 0 {
         return Err(Hc4jError::InvalidParam(
             "kv_cache_append_f16 dimensions (num_kv_heads, max_seq_len, head_dim, seq_len) must be positive",
@@ -339,7 +384,7 @@ pub fn run_kv_cache_append_f16(
     let pipeline = engine.get_or_compile("kv_cache_append_f16", "main", KV_CACHE_APPEND_F16_WGSL)?;
     let params = KvAppendParams {
         params0: [num_kv_heads, max_seq_len, head_dim, seq_len],
-        params1: [pos_offset, total_pairs_u32, 0, 0],
+        params1: [pos_offset, total_pairs_u32, u32::from(is_bf16), 0],
     };
 
     let trap = ErrorTrap::push(&engine.device);
@@ -367,6 +412,32 @@ pub fn run_kv_cache_unpack_f16(
     head_dim: u32,
     start_pos: u32,
     len: u32,
+) -> Hc4jResult<()> {
+    run_kv_cache_unpack_packed16(id_cache, id_out, num_kv_heads, max_seq_len, head_dim, start_pos, len, false)
+}
+
+pub fn run_kv_cache_unpack_bf16(
+    id_cache: TensorId,
+    id_out: TensorId,
+    num_kv_heads: u32,
+    max_seq_len: u32,
+    head_dim: u32,
+    start_pos: u32,
+    len: u32,
+) -> Hc4jResult<()> {
+    run_kv_cache_unpack_packed16(id_cache, id_out, num_kv_heads, max_seq_len, head_dim, start_pos, len, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_kv_cache_unpack_packed16(
+    id_cache: TensorId,
+    id_out: TensorId,
+    num_kv_heads: u32,
+    max_seq_len: u32,
+    head_dim: u32,
+    start_pos: u32,
+    len: u32,
+    is_bf16: bool,
 ) -> Hc4jResult<()> {
     if num_kv_heads == 0 || max_seq_len == 0 || head_dim == 0 || len == 0 {
         return Err(Hc4jError::InvalidParam(
@@ -433,7 +504,7 @@ pub fn run_kv_cache_unpack_f16(
     let pipeline = engine.get_or_compile("kv_cache_unpack_f16", "main", KV_CACHE_UNPACK_F16_WGSL)?;
     let params = KvAppendParams {
         params0: [num_kv_heads, max_seq_len, head_dim, len],
-        params1: [start_pos, total_pairs_u32, 0, 0],
+        params1: [start_pos, total_pairs_u32, u32::from(is_bf16), 0],
     };
 
     let trap = ErrorTrap::push(&engine.device);

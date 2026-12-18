@@ -83,11 +83,6 @@ impl UnifiedLlmRunner {
         distributed_ranks: Option<u32>,
     ) -> Hc4jResult<(Self, Tokenizer, ChatTemplate, String, String)> {
         let path_ref = path.as_ref();
-        if requested == LlmBackend::VulkanFast && target_dtype == DType::BF16 {
-            return Err(Hc4jError::Unsupported(
-                "BF16 weight storage currently requires the wgpu backend",
-            ));
-        }
         if distributed_ranks.is_some() && requested == LlmBackend::VulkanFast {
             return Err(Hc4jError::InvalidParam(
                 "--distributed currently requires --backend wgpu (or auto)",
@@ -95,7 +90,6 @@ impl UnifiedLlmRunner {
         }
 
         let try_vulkan_fast = distributed_ranks.is_none()
-            && target_dtype != DType::BF16
             && matches!(requested, LlmBackend::Auto | LlmBackend::VulkanFast)
             && hc4rs::vulkan_fast::is_available();
 
@@ -129,7 +123,7 @@ impl UnifiedLlmRunner {
         let _ = try_vulkan_fast;
 
         let model = Model::load_with_dtype(path_ref, target_dtype)?;
-        let eff_kv = if !model.config.head_dim.is_multiple_of(2) && kv_dtype == DType::F16 {
+        let eff_kv = if !model.config.head_dim.is_multiple_of(2) && matches!(kv_dtype, DType::F16 | DType::BF16) {
             DType::F32
         } else {
             kv_dtype
@@ -258,7 +252,7 @@ impl Model {
         Self::load_with_dtype(path, DType::F16)
     }
 
-    /// Loads a model with an explicit target dtype (`F16` or `F32`) for non-quantized checkpoints.
+    /// Loads a model with an explicit target dtype (`F16`, `BF16`, or `F32`) for non-quantized checkpoints.
     pub fn load_with_dtype(path: impl AsRef<Path>, target_dtype: DType) -> Hc4jResult<Self> {
         Engine::init()?;
         let p = path.as_ref();
@@ -320,7 +314,8 @@ impl Model {
         Ok((runner, self.tokenizer, self.chat_template))
     }
 
-    /// Consumes the weights and builds a stateful [`LlmRunner`] with explicit KV cache dtype (`DType::F16` or `DType::F32`).
+    /// Consumes the weights and builds a stateful [`LlmRunner`] with explicit KV cache dtype
+    /// (`DType::F16`, `DType::BF16`, or `DType::F32`).
     pub fn into_runner_with_kv_dtype(
         self,
         max_seq_len: usize,

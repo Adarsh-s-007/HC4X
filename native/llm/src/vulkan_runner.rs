@@ -1,7 +1,7 @@
 //! Bare-metal `ash` Vulkan direct-compute LLM inference engine (`VulkanFastRunner`).
 //!
 //! Executes the full transformer graph (Llama 3 / SmolLM2, Qwen2.5, Qwen3, Mistral,
-//! Dense Gemma 2/3/4; GGUF & HF Safetensors; F16 & F32 KV cache) in a single
+//! Dense Gemma 2/3/4; GGUF & HF Safetensors; F16, BF16 & F32 KV caches) in a single
 //! `VkCommandBuffer` per forward step with pre-allocated static descriptor sets,
 //! push constants, SPIR-V 1.6 hardware `OpSDot` (`dp4a`) quantized GEMV, and 4-byte
 //! GPU greedy argmax readback — completely bypassing `wgpu-core`.
@@ -234,7 +234,7 @@ pub struct VulkanFastRunner {
     has_any_quant_layer: bool,
     max_quant_dequant_u32_elems: usize,
 
-    // Persistent VRAM KV-cache (`F16` packed u32 pairs or `F32`)
+    // Persistent VRAM KV-cache (packed `F16`/`BF16` u32 pairs or `F32`)
     k_caches: Vec<FastBuf>,
     v_caches: Vec<FastBuf>,
 
@@ -251,7 +251,8 @@ fn ggml_to_weight_kind(t: GgmlType) -> Hc4jResult<WeightKind> {
     }
     match t {
         GgmlType::F32 => Ok(WeightKind::F32),
-        GgmlType::F16 | GgmlType::BF16 => Ok(WeightKind::F16),
+        GgmlType::F16 => Ok(WeightKind::F16),
+        GgmlType::BF16 => Ok(WeightKind::F32),
         _ => Err(Hc4jError::Unsupported("unsupported GGUF weight dtype in vulkan_fast")),
     }
 }
@@ -303,10 +304,10 @@ fn read_gguf_matrix(gguf: &GgufFile, name: &str, bias_name: Option<&str>) -> Hc4
     let kind = ggml_to_weight_kind(info.ggml_type)?;
     let raw_bytes = if info.ggml_type == GgmlType::BF16 {
         let src = gguf.read_tensor_bytes(name)?;
-        let mut out = Vec::with_capacity(src.len());
+        let mut out = Vec::with_capacity(rows * cols * 4);
         for c in src.as_chunks::<2>().0 {
             let f = bf16_bits_to_f32(u16::from_le_bytes(*c));
-            out.extend_from_slice(&f32_to_f16_bits(f).to_le_bytes());
+            out.extend_from_slice(&f.to_le_bytes());
         }
         out
     } else {
@@ -357,6 +358,7 @@ fn read_sf_matrix(
     bias_name: Option<&str>,
     target_dtype: DType,
 ) -> Hc4jResult<LoadedLinear> {
+    let target_dtype = if target_dtype == DType::BF16 { DType::F32 } else { target_dtype };
     let info = reader.tensor_info(name).ok_or(Hc4jError::NotFound)?;
     if info.shape.len() != 2 {
         return Err(Hc4jError::InvalidParam("expected 2D matrix tensor in safetensors"));
@@ -462,11 +464,7 @@ impl VulkanFastRunner {
     ) -> Hc4jResult<(Self, Tokenizer, ChatTemplate)> {
         match target_float_dtype {
             DType::F16 | DType::F32 => {}
-            DType::BF16 => {
-                return Err(Hc4jError::Unsupported(
-                    "BF16 weight storage currently requires the wgpu backend",
-                ));
-            }
+            DType::BF16 => {}
             DType::I32 => {
                 return Err(Hc4jError::InvalidParam(
                     "target_float_dtype must be F32, F16, or BF16",
@@ -635,10 +633,9 @@ impl VulkanFastRunner {
             };
 
         let eff_kv = match kv_dtype {
-            DType::F16 if config.head_dim.is_multiple_of(2) => DType::F16,
-            DType::F16 | DType::F32 => DType::F32,
-            DType::I32 => return Err(Hc4jError::InvalidParam("KV cache dtype must be F16 or F32")),
-            DType::BF16 => return Err(Hc4jError::InvalidParam("BF16 KV caches are not supported yet")),
+            packed @ (DType::F16 | DType::BF16) if config.head_dim.is_multiple_of(2) => packed,
+            DType::F16 | DType::BF16 | DType::F32 => DType::F32,
+            DType::I32 => return Err(Hc4jError::InvalidParam("KV cache dtype must be F16, BF16, or F32")),
         };
         let cap = max_seq_len.max(1).min(config.max_position_embeddings.max(1));
 
@@ -722,7 +719,7 @@ impl VulkanFastRunner {
         }
 
         // Allocate persistent KV caches
-        let kv_per_layer_bytes = if eff_kv == DType::F16 {
+        let kv_per_layer_bytes = if matches!(eff_kv, DType::F16 | DType::BF16) {
             (config.num_key_value_heads * cap * (config.head_dim / 2) * 4) as u64
         } else {
             (config.num_key_value_heads * cap * config.head_dim * 4) as u64
@@ -968,7 +965,6 @@ impl VulkanFastRunner {
                 }
             }
         };
-        let is_f16_kv = eff_kv == DType::F16;
         let decode_pipes = DecodePipes {
             embed: dev.pipeline_handle(pipe_names::EMBEDDING)?,
             quantize_q8_1: if use_dp4a {
@@ -993,15 +989,17 @@ impl VulkanFastRunner {
             })?,
             split_qkv: dev.pipeline_handle(pipe_names::SPLIT_QKV)?,
             rope: dev.pipeline_handle(pipe_names::ROPE)?,
-            kv_append: dev.pipeline_handle(if is_f16_kv {
-                pipe_names::KV_APPEND_F16
-            } else {
-                pipe_names::KV_APPEND_F32
+            kv_append: dev.pipeline_handle(match eff_kv {
+                DType::F16 => pipe_names::KV_APPEND_F16,
+                DType::BF16 => pipe_names::KV_APPEND_BF16,
+                DType::F32 => pipe_names::KV_APPEND_F32,
+                DType::I32 => unreachable!(),
             })?,
-            attn: dev.pipeline_handle(if is_f16_kv {
-                pipe_names::DECODE_ATTN_F16
-            } else {
-                pipe_names::DECODE_ATTN_F32
+            attn: dev.pipeline_handle(match eff_kv {
+                DType::F16 => pipe_names::DECODE_ATTN_F16,
+                DType::BF16 => pipe_names::DECODE_ATTN_BF16,
+                DType::F32 => pipe_names::DECODE_ATTN_F32,
+                DType::I32 => unreachable!(),
             })?,
             gated_split: dev.pipeline_handle(pipe_names::GATED_SPLIT)?,
             gated_sep: dev.pipeline_handle(pipe_names::GATED_SEP)?,
@@ -1135,7 +1133,7 @@ impl VulkanFastRunner {
         let eps = self.config.rms_norm_eps;
         let use_dp4a = self.dev.caps().supports_dp4a;
         let sg32_exact = self.dev.is_sg32_exact();
-        let is_f16_kv = self.kv_dtype == DType::F16;
+        let is_packed_kv = matches!(self.kv_dtype, DType::F16 | DType::BF16);
         let is_geglu = u32::from(self.config.use_geglu);
         let interleaved = u32::from(self.config.rope_interleaved);
         let scale = 1.0f32 / (self.config.head_dim as f32).sqrt();
@@ -1179,7 +1177,7 @@ impl VulkanFastRunner {
             self.max_seq_len as u32,
             pos as u32,
         ];
-        let kv_elems = if is_f16_kv { kv_dim / 2 } else { kv_dim };
+        let kv_elems = if is_packed_kv { kv_dim / 2 } else { kv_dim };
         let kv_gx = (kv_elems as u32).div_ceil(256);
         let q8_h_gx = quantize_q8_1_dispatch_x(h, sg32_exact);
         let q8_q_gx = quantize_q8_1_dispatch_x(q_dim, sg32_exact);
@@ -1694,16 +1692,18 @@ impl VulkanFastRunner {
         let kv_dim = self.config.num_key_value_heads * self.config.head_dim;
         let inter = self.config.intermediate_size;
         let eps = self.config.rms_norm_eps;
-        let is_f16_kv = self.kv_dtype == DType::F16;
-        let kv_append_pipe = if is_f16_kv {
-            pipe_names::KV_APPEND_F16
-        } else {
-            pipe_names::KV_APPEND_F32
+        let is_packed_kv = matches!(self.kv_dtype, DType::F16 | DType::BF16);
+        let kv_append_pipe = match self.kv_dtype {
+            DType::F16 => pipe_names::KV_APPEND_F16,
+            DType::BF16 => pipe_names::KV_APPEND_BF16,
+            DType::F32 => pipe_names::KV_APPEND_F32,
+            DType::I32 => unreachable!(),
         };
-        let attn_pipe = if is_f16_kv {
-            pipe_names::ATTN_F16
-        } else {
-            pipe_names::ATTN_F32
+        let attn_pipe = match self.kv_dtype {
+            DType::F16 => pipe_names::ATTN_F16,
+            DType::BF16 => pipe_names::ATTN_BF16,
+            DType::F32 => pipe_names::ATTN_F32,
+            DType::I32 => unreachable!(),
         };
         let is_geglu = u32::from(self.config.use_geglu);
         let interleaved = u32::from(self.config.rope_interleaved);
@@ -2077,7 +2077,7 @@ impl VulkanFastRunner {
                     &self.k_caches[l],
                     &self.v_caches[l],
                 ])?;
-                let kv_elems = if is_f16_kv { m * (kv_dim / 2) } else { m * kv_dim };
+                let kv_elems = if is_packed_kv { m * (kv_dim / 2) } else { m * kv_dim };
                 self.dev.dispatch(
                     kv_append_pipe,
                     s_kva,

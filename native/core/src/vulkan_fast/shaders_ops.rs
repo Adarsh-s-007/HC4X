@@ -439,10 +439,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 /// Fused K & V append: copies `[M, H_kv * D_h]` into `[H_kv, max_seq, D_h]` starting at `pos`.
-/// Works cleanly for both `F16` (`u32` pairs) and `F32` caches!
+/// The base generator supports `F16` (`u32` pairs) and `F32` caches; the BF16 wrapper
+/// below reuses the packed layout with BF16 conversion.
 /// Bindings: `0: K_in (f32)`, `1: V_in (f32)`, `2: K_cache (u32 or f32)`, `3: V_cache (u32 or f32)`.
 /// Dispatch:
-/// - `F16`: `(ceil(M * H_kv * (D_h / 2) / 256), 1, 1)`
+/// - packed `F16`/`BF16`: `(ceil(M * H_kv * (D_h / 2) / 256), 1, 1)`
 /// - `F32`: `(ceil(M * H_kv * D_h / 256), 1, 1)`
 pub fn wgsl_kv_append(is_f16: bool) -> &'static str {
     if is_f16 {
@@ -518,10 +519,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
+pub fn wgsl_kv_append_bf16() -> String {
+    let source = wgsl_kv_append(true)
+        .replace(
+            "pack2x16float(vec2<f32>(K_in[src0], K_in[src0 + 1u]))",
+            "pack2_bf16(vec2<f32>(K_in[src0], K_in[src0 + 1u]))",
+        )
+        .replace(
+            "pack2x16float(vec2<f32>(V_in[src0], V_in[src0 + 1u]))",
+            "pack2_bf16(vec2<f32>(V_in[src0], V_in[src0 + 1u]))",
+        );
+    source.replace(
+        "@compute @workgroup_size(256, 1, 1)",
+        r#"
+fn f32_to_bf16_bits(val: f32) -> u32 {
+    let bits = bitcast<u32>(val);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+        return ((bits >> 16u) & 0x8000u) | 0x7FC0u;
+    }
+    let lsb = (bits >> 16u) & 1u;
+    return ((bits + 0x7FFFu + lsb) >> 16u) & 0xFFFFu;
+}
+
+fn pack2_bf16(v: vec2<f32>) -> u32 {
+    return f32_to_bf16_bits(v.x) | (f32_to_bf16_bits(v.y) << 16u);
+}
+
+@compute @workgroup_size(256, 1, 1)"#,
+    )
+}
+
 /// Single-pass online-softmax GQA Decode Attention (`M = 1`) and FlashAttention Prefill (`M >= 1`).
 /// Bindings: `0: Q [M, H_q * D_h] (f32)`, `1: K_cache`, `2: V_cache`, `3: Out [M, H_q * D_h] (f32)`.
 /// Dispatch: `(h_q, m, 1)`.
-/// Supports `D_h <= 256`, `F16` (`u32` packed) or `F32` KV cache, `sliding_window`, `softcap`, causal masking!
+/// Supports `D_h <= 256`, packed `F16`/`BF16` (`u32`) or `F32` KV caches, `sliding_window`, `softcap`, and causal masking.
 pub fn wgsl_attention_online_softmax(
     is_f16_kv: bool,
     sg_mode: AttnSubgroupMode,
@@ -1397,6 +1428,26 @@ fn main(
     }
 }
 
+/// BF16 KV-cache variant of [`wgsl_attention_online_softmax`]. The cache uses
+/// the same two-values-per-`u32` layout as F16, but each half-word is a BF16
+/// bit pattern rather than IEEE-754 binary16.
+pub fn wgsl_attention_online_softmax_bf16(sg_mode: AttnSubgroupMode, is_decode: bool) -> String {
+    let source = wgsl_attention_online_softmax(true, sg_mode, is_decode)
+        .replace("unpack2x16float(K_cache[", "unpack2_bf16(K_cache[")
+        .replace("unpack2x16float(V_cache[", "unpack2_bf16(V_cache[");
+    source.replace(
+        "var<immediate> pc: Pc;",
+        r#"var<immediate> pc: Pc;
+
+fn unpack2_bf16(bits: u32) -> vec2<f32> {
+    return vec2<f32>(
+        bitcast<f32>((bits & 0xFFFFu) << 16u),
+        bitcast<f32>(bits & 0xFFFF0000u)
+    );
+}"#,
+    )
+}
+
 /// Fused SwiGLU / GeGLU on a merged `[M, 2 * I]` Gate+Up buffer -> `Out[M, I]`.
 /// Bindings: `0: GateUp (f32)`, `1: Out (f32)`.
 /// Dispatch: `(ceil(M * I / 256), 1, 1)`, `@workgroup_size(256, 1, 1)`.
@@ -1703,12 +1754,14 @@ mod tests {
     #[test]
     fn all_llm_op_shaders_compile_cleanly() {
         let flags = CompileFlags::default();
+        let kv_append_bf16 = wgsl_kv_append_bf16();
         let cases: &[(&str, &str)] = &[
             ("embedding", wgsl_embedding()),
             ("rms_norm", wgsl_rms_norm()),
             ("residual_rms_norm", wgsl_residual_rms_norm()),
             ("rope", wgsl_rope()),
             ("kv_append_f16", wgsl_kv_append(true)),
+            ("kv_append_bf16", &kv_append_bf16),
             ("kv_append_f32", wgsl_kv_append(false)),
             ("gated_act_mul_split", wgsl_gated_act_mul_split()),
             ("gated_act_mul_sep", wgsl_gated_act_mul_sep()),
@@ -1758,6 +1811,17 @@ mod tests {
                         f,
                     )
                     .expect("attn spv");
+
+                    if is_f16 {
+                        let bf16 = wgsl_attention_online_softmax_bf16(mode, is_dec);
+                        compile_wgsl_to_spv(
+                            &format!("attn_bf16_{mode:?}_dec{is_dec}"),
+                            &bf16,
+                            "main",
+                            f,
+                        )
+                        .expect("bf16 attn spv");
+                    }
                 }
             }
         }

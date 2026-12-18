@@ -106,8 +106,8 @@ hc4x bench --quick
 
 Useful runtime flags & environment knobs for `hc4x run` / `hc4x serve`:
 - `--backend <auto|vulkan-fast|wgpu>` — auto-select bare-metal `ash` `vulkan-fast` on Linux/Windows Vulkan (`auto`, default) or force `wgpu`.
-- `--dtype <f16|bf16|f32>` — target floating-point model weight storage (`f16` by default); BF16 weights use packed storage with F32 math on `wgpu` (not yet supported by `vulkan-fast`).
-- `--kv-dtype <f16|f32>` — `F16` KV cache by default (halves KV VRAM and doubles decode attention bandwidth).
+- `--dtype <f16|bf16|f32>` — target floating-point model weight storage (`f16` by default). `wgpu` retains packed BF16 weights with F32 math; `vulkan-fast` accepts BF16 checkpoints and normalizes its linear weights to F32.
+- `--kv-dtype <f16|bf16|f32>` — KV-cache storage dtype (`f16` by default). Packed `f16` and `bf16` caches both use 2 bytes per element, halving KV VRAM and doubling decode-attention bandwidth versus `f32`.
 - `--profile` — prints CPU encode time and per-stage `VkQueryPool` GPU timestamps (`norm`, `qkv`, `rope_kv`, `attn`, `o_proj`, `mlp`, `lm_head`, `argmax`).
 - `--distributed [ranks]` — enables persistent zero-reupload Split-KV decode + Tensor-Parallel MLP across GPUs (`0` = auto-detect).
 - `HC4X_DISABLE_COOPMAT=1` — disables `VK_KHR_cooperative_matrix` Tensor Core prefill for A/B benchmarking against tiled WGSL.
