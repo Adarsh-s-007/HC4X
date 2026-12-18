@@ -21,12 +21,16 @@ pub use device::{
 pub use memory::{FastBuf, copy_buffer_region_sync, copy_buffer_sync};
 pub use pipeline::{FastOpProfiler, FastPipeline, MAX_PUSH_BYTES, ProfileStage, VulkanFastPipelines};
 pub use shaders::{dequant_dispatch_x, gemv_dp4a_rows_per_wg, quantize_q8_1_dispatch_x};
+pub use shaders_ops::rope_kv_append_dispatch_x;
 
 /// Opaque Vulkan descriptor set handle re-exported so downstream crates (`hc4x-llm`)
 /// do not need a direct dependency on `ash`.
 pub type FastDescriptorSet = vk::DescriptorSet;
 
-use coopmat::{build_coopmat_gemm_f16_spv, build_coopmat_gemm_q4k_spv};
+use coopmat::{
+    build_coopmat_gemm_f16_spv_cfg, build_coopmat_gemm_q4k_spv_cfg,
+    build_coopmat_gemm_q6k_spv_cfg,
+};
 use pipeline::BatchState;
 use shaders::{
     CompileFlags, compile_wgsl_to_spv, wgsl_dequant_to_f16, wgsl_gemv_float,
@@ -35,9 +39,10 @@ use shaders::{
 };
 use shaders_ops::{
     AttnSubgroupMode, wgsl_add_in_place, wgsl_argmax_stage1, wgsl_argmax_stage2,
-    wgsl_attention_online_softmax, wgsl_cast_f32_to_f16, wgsl_embedding, wgsl_gated_act_mul_sep,
-    wgsl_gated_act_mul_split, wgsl_kv_append, wgsl_residual_rms_norm_opt, wgsl_rms_norm_opt,
-    wgsl_rope, wgsl_softcap_tanh, wgsl_split_qkv,
+    wgsl_attention_online_softmax_hd, wgsl_cast_f32_to_f16, wgsl_embedding,
+    wgsl_gated_act_mul_sep, wgsl_gated_act_mul_split, wgsl_kv_append,
+    wgsl_residual_rms_norm_opt, wgsl_rms_norm_opt, wgsl_rope, wgsl_rope_kv_append,
+    wgsl_softcap_tanh, wgsl_split_qkv,
 };
 
 const STAGING_CHUNK_BYTES: usize = 32 * 1024 * 1024;
@@ -53,7 +58,11 @@ pub mod pipe_names {
     pub const MATMUL_F32_F32: &str = "matmul_f32_f32";
     pub const CAST_F32_TO_F16: &str = "cast_f32_to_f16";
     pub const COOPMAT_GEMM_F16: &str = "coopmat_gemm_f16";
+    pub const COOPMAT_GEMM_F16_64: &str = "coopmat_gemm_f16_64";
     pub const COOPMAT_GEMM_Q4K: &str = "coopmat_gemm_q4k";
+    pub const COOPMAT_GEMM_Q4K_64: &str = "coopmat_gemm_q4k_64";
+    pub const COOPMAT_GEMM_Q6K: &str = "coopmat_gemm_q6k";
+    pub const COOPMAT_GEMM_Q6K_64: &str = "coopmat_gemm_q6k_64";
     pub const EMBEDDING: &str = "embedding";
     pub const RMS_NORM: &str = "rms_norm";
     pub const RMS_NORM_VEC4: &str = "rms_norm_vec4";
@@ -62,10 +71,16 @@ pub mod pipe_names {
     pub const ROPE: &str = "rope";
     pub const KV_APPEND_F16: &str = "kv_append_f16";
     pub const KV_APPEND_F32: &str = "kv_append_f32";
+    pub const ROPE_KV_APPEND_F16: &str = "rope_kv_append_f16";
+    pub const ROPE_KV_APPEND_F32: &str = "rope_kv_append_f32";
     pub const ATTN_F16: &str = "attn_f16";
     pub const ATTN_F32: &str = "attn_f32";
+    pub const ATTN_F16_128: &str = "attn_f16_128";
+    pub const ATTN_F32_128: &str = "attn_f32_128";
     pub const DECODE_ATTN_F16: &str = "decode_attn_f16";
     pub const DECODE_ATTN_F32: &str = "decode_attn_f32";
+    pub const DECODE_ATTN_F16_128: &str = "decode_attn_f16_128";
+    pub const DECODE_ATTN_F32_128: &str = "decode_attn_f32_128";
     pub const GATED_SPLIT: &str = "gated_act_mul_split";
     pub const GATED_SEP: &str = "gated_act_mul_sep";
     pub const SPLIT_QKV: &str = "split_qkv";
@@ -120,6 +135,7 @@ pub struct VulkanFastDevice {
     stage_ranges_scratch: Vec<(ProfileStage, u32, u32)>,
     stamps_scratch: Vec<u64>,
     pending_query_resets: u32,
+    compute_barrier: [vk::MemoryBarrier<'static>; 1],
 }
 
 impl VulkanFastDevice {
@@ -131,6 +147,9 @@ impl VulkanFastDevice {
         let staging_host = FastBuf::new_host_mapped(&ctx, STAGING_CHUNK_BYTES as u64)?;
         let argmax_host = FastBuf::new_host_mapped(&ctx, 16)?;
         let dummy_bias = FastBuf::new_device(&ctx, 16)?;
+        let compute_barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
 
         let mut dev = Self {
             ctx,
@@ -142,6 +161,7 @@ impl VulkanFastDevice {
             stage_ranges_scratch: Vec::with_capacity(512),
             stamps_scratch: Vec::with_capacity(1024),
             pending_query_resets: FAST_QUERY_POOL_SIZE,
+            compute_barrier,
         };
         let zeros = [0u8; 16];
         dev.upload_bytes(dev.dummy_bias.buffer, dev.dummy_bias.size, &zeros)?;
@@ -163,6 +183,13 @@ impl VulkanFastDevice {
         self.ctx.caps.supports_subgroup_arithmetic
             && self.ctx.caps.min_subgroup_size == 32
             && self.ctx.caps.max_subgroup_size == 32
+    }
+
+    /// Returns `true` when fixed 64-lane subgroup arithmetic is guaranteed (AMD RDNA/CDNA wave64).
+    pub fn is_sg64_exact(&self) -> bool {
+        self.ctx.caps.supports_subgroup_arithmetic
+            && self.ctx.caps.min_subgroup_size == 64
+            && self.ctx.caps.max_subgroup_size == 64
     }
 
     /// Resolves a precompiled [`FastPipeline`] handle for zero-lookup decode dispatches.
@@ -195,15 +222,36 @@ impl VulkanFastDevice {
     }
 
     /// Returns `true` when the `VK_KHR_cooperative_matrix` (`16x16x16 F16->F32`) Tensor Core
-    /// GEMM pipeline is compiled and ready (and not disabled by `HC4X_DISABLE_COOPMAT=1`).
+    /// GEMM pipeline (`BM=128`) is compiled and ready (and not disabled by `HC4X_DISABLE_COOPMAT=1`).
     pub fn has_coopmat_gemm(&self) -> bool {
         self.pipelines.has_pipeline(pipe_names::COOPMAT_GEMM_F16)
     }
 
+    /// Returns `true` when the compact `BM=64` `F16` CoopMat Tensor Core GEMM is compiled.
+    pub fn has_coopmat_f16_bm64(&self) -> bool {
+        self.pipelines.has_pipeline(pipe_names::COOPMAT_GEMM_F16_64)
+    }
+
     /// Returns `true` when fused `Q4_K` direct-to-shared-memory `VK_KHR_cooperative_matrix`
-    /// Tensor Core GEMM (`coopmat_gemm_q4k`) is compiled and ready.
+    /// Tensor Core GEMM (`coopmat_gemm_q4k`, `BM=128`) is compiled and ready.
     pub fn has_coopmat_q4k_gemm(&self) -> bool {
         self.pipelines.has_pipeline(pipe_names::COOPMAT_GEMM_Q4K)
+    }
+
+    /// Returns `true` when the compact `BM=64` fused `Q4_K` CoopMat GEMM is compiled.
+    pub fn has_coopmat_q4k_bm64(&self) -> bool {
+        self.pipelines.has_pipeline(pipe_names::COOPMAT_GEMM_Q4K_64)
+    }
+
+    /// Returns `true` when fused `Q6_K` direct-to-shared-memory `VK_KHR_cooperative_matrix`
+    /// Tensor Core GEMM (`coopmat_gemm_q6k`, `BM=128`) is compiled and ready.
+    pub fn has_coopmat_q6k_gemm(&self) -> bool {
+        self.pipelines.has_pipeline(pipe_names::COOPMAT_GEMM_Q6K)
+    }
+
+    /// Returns `true` when the compact `BM=64` fused `Q6_K` CoopMat GEMM is compiled.
+    pub fn has_coopmat_q6k_bm64(&self) -> bool {
+        self.pipelines.has_pipeline(pipe_names::COOPMAT_GEMM_Q6K_64)
     }
 
     /// Allocates a `DEVICE_LOCAL` storage buffer of at least `bytes` bytes (rounded up to >= 16).
@@ -485,9 +533,11 @@ impl VulkanFastDevice {
             .ensure_pipeline(pipe_names::MATMUL_F32_F32, 4, "main", &mm_f32_spv)?;
 
         // Subgroup-accelerated & vec4-vectorized RMSNorm / Residual-RMSNorm
-        let use_norm_sg = self.ctx.caps.supports_subgroup_arithmetic
+        let sg64_exact = self.is_sg64_exact();
+        let use_norm_sg = (self.ctx.caps.supports_subgroup_arithmetic
             && self.ctx.caps.min_subgroup_size >= 8
-            && self.ctx.caps.max_subgroup_size <= 32;
+            && self.ctx.caps.max_subgroup_size <= 32)
+            || sg64_exact;
         let norm_flags = CompileFlags {
             spirv_1_6: self.ctx.caps.spirv_1_6_supported,
             subgroups: use_norm_sg,
@@ -509,6 +559,8 @@ impl VulkanFastDevice {
             (pipe_names::ROPE, 1, wgsl_rope()),
             (pipe_names::KV_APPEND_F16, 4, wgsl_kv_append(true)),
             (pipe_names::KV_APPEND_F32, 4, wgsl_kv_append(false)),
+            (pipe_names::ROPE_KV_APPEND_F16, 4, wgsl_rope_kv_append(true)),
+            (pipe_names::ROPE_KV_APPEND_F32, 4, wgsl_rope_kv_append(false)),
             (pipe_names::GATED_SPLIT, 2, wgsl_gated_act_mul_split()),
             (pipe_names::GATED_SEP, 3, wgsl_gated_act_mul_sep()),
             (pipe_names::SPLIT_QKV, 4, wgsl_split_qkv()),
@@ -524,32 +576,32 @@ impl VulkanFastDevice {
         }
 
         // Hardware Tensor Cores (`VK_KHR_cooperative_matrix`, 16x16x16 F16->F32)
+        // Cross-vendor wave32 & wave64, high-occupancy BM=128 (21 KiB SMEM) and compact BM=64 (16 KiB SMEM).
         // Strict graceful fallback: skip when unsupported, disabled via HC4X_DISABLE_COOPMAT=1,
         // or if pipeline compilation fails on an idiosyncratic driver.
         let disable_coopmat = std::env::var("HC4X_DISABLE_COOPMAT").ok().as_deref() == Some("1");
         if self.ctx.caps.coopmat_16x16x16_f16_f32 && !disable_coopmat {
-            let coop_spv = build_coopmat_gemm_f16_spv();
-            if let Err(err) =
-                self.pipelines
-                    .ensure_pipeline(pipe_names::COOPMAT_GEMM_F16, 4, "main", &coop_spv)
-            {
-                eprintln!(
-                    "[hc4rs] VK_KHR_cooperative_matrix F16 pipeline unavailable ({err}); using TILE_32 F16 GEMM"
-                );
-            }
-            let coop_q4k_spv = build_coopmat_gemm_q4k_spv();
-            if let Err(err) =
-                self.pipelines
-                    .ensure_pipeline(pipe_names::COOPMAT_GEMM_Q4K, 4, "main", &coop_q4k_spv)
-            {
-                eprintln!(
-                    "[hc4rs] VK_KHR_cooperative_matrix Q4_K pipeline unavailable ({err}); using dequant+F16 GEMM"
-                );
+            let sg_size = self.ctx.caps.subgroup_size;
+            for (name, bm, label, spv) in [
+                (pipe_names::COOPMAT_GEMM_F16, 128u32, "F16 BM=128", build_coopmat_gemm_f16_spv_cfg(128, sg_size)),
+                (pipe_names::COOPMAT_GEMM_F16_64, 64, "F16 BM=64", build_coopmat_gemm_f16_spv_cfg(64, sg_size)),
+                (pipe_names::COOPMAT_GEMM_Q4K, 128, "Q4_K BM=128", build_coopmat_gemm_q4k_spv_cfg(128, sg_size)),
+                (pipe_names::COOPMAT_GEMM_Q4K_64, 64, "Q4_K BM=64", build_coopmat_gemm_q4k_spv_cfg(64, sg_size)),
+                (pipe_names::COOPMAT_GEMM_Q6K, 128, "Q6_K BM=128", build_coopmat_gemm_q6k_spv_cfg(128, sg_size)),
+                (pipe_names::COOPMAT_GEMM_Q6K_64, 64, "Q6_K BM=64", build_coopmat_gemm_q6k_spv_cfg(64, sg_size)),
+            ] {
+                if let Err(err) = self.pipelines.ensure_pipeline(name, 4, "main", &spv) {
+                    eprintln!(
+                        "[hc4rs] VK_KHR_cooperative_matrix {label} (sg={sg_size}, bm={bm}) unavailable ({err}); using fallback GEMM"
+                    );
+                }
             }
         }
 
         let sg_mode = if sg32_exact {
             AttnSubgroupMode::FixedWave32
+        } else if sg64_exact {
+            AttnSubgroupMode::FixedWave64
         } else if use_norm_sg {
             AttnSubgroupMode::DynamicSubgroup
         } else {
@@ -560,13 +612,17 @@ impl VulkanFastDevice {
             subgroups: sg_mode != AttnSubgroupMode::PortableFallback,
             ..Default::default()
         };
-        for (name, is_f16, is_dec) in [
-            (pipe_names::ATTN_F16, true, false),
-            (pipe_names::ATTN_F32, false, false),
-            (pipe_names::DECODE_ATTN_F16, true, true),
-            (pipe_names::DECODE_ATTN_F32, false, true),
+        for (name, is_f16, is_dec, max_hd) in [
+            (pipe_names::ATTN_F16, true, false, 256u32),
+            (pipe_names::ATTN_F32, false, false, 256),
+            (pipe_names::ATTN_F16_128, true, false, 128),
+            (pipe_names::ATTN_F32_128, false, false, 128),
+            (pipe_names::DECODE_ATTN_F16, true, true, 256),
+            (pipe_names::DECODE_ATTN_F32, false, true, 256),
+            (pipe_names::DECODE_ATTN_F16_128, true, true, 128),
+            (pipe_names::DECODE_ATTN_F32_128, false, true, 128),
         ] {
-            let src = wgsl_attention_online_softmax(is_f16, sg_mode, is_dec);
+            let src = wgsl_attention_online_softmax_hd(is_f16, sg_mode, is_dec, max_hd);
             let spv = compile_wgsl_to_spv(name, &src, "main", attn_flags)?;
             self.pipelines.ensure_pipeline(name, 4, "main", &spv)?;
         }
@@ -669,15 +725,12 @@ impl VulkanFastDevice {
 
         unsafe {
             if barrier_before && batch.has_prior_compute {
-                let mb = vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
                 self.ctx.device.cmd_pipeline_barrier(
                     self.ctx.cmd_buf,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
-                    &[mb],
+                    &self.compute_barrier,
                     &[],
                     &[],
                 );
@@ -1516,10 +1569,11 @@ mod tests {
             return;
         }
 
-        for &(m, k, n, with_bias) in &[
-            (64usize, 64usize, 64usize, false),
-            (128, 256, 256, false),
-            (113, 256, 131, true),
+        for &(pipe, tile_m, m, k, n, with_bias) in &[
+            (pipe_names::COOPMAT_GEMM_F16_64, 64usize, 48usize, 64usize, 64usize, false),
+            (pipe_names::COOPMAT_GEMM_F16_64, 64, 48, 256, 131, true),
+            (pipe_names::COOPMAT_GEMM_F16, 128, 128, 256, 256, false),
+            (pipe_names::COOPMAT_GEMM_F16, 128, 113, 256, 131, true),
         ] {
             let a_f32: Vec<f32> = (0..m * k)
                 .map(|i| (((i * 19 + 7) % 41) as f32 - 20.0) * 0.04)
@@ -1592,11 +1646,11 @@ mod tests {
             )
             .unwrap();
             dev.dispatch(
-                pipe_names::COOPMAT_GEMM_F16,
+                pipe,
                 set_mm,
                 &push_words(&[m as u32, k as u32, n as u32, u32::from(with_bias)]),
                 n.div_ceil(128) as u32,
-                m.div_ceil(64) as u32,
+                m.div_ceil(tile_m) as u32,
                 1,
                 ProfileStage::Mlp,
                 true,
@@ -1608,7 +1662,7 @@ mod tests {
                 let err = (got[i] - cpu_ref[i]).abs();
                 assert!(
                     err < 0.05,
-                    "coopmat ({m}x{k}x{n}, bias={with_bias}) idx {i}: got {} vs ref {}",
+                    "{pipe} ({m}x{k}x{n}, bias={with_bias}) idx {i}: got {} vs ref {}",
                     got[i],
                     cpu_ref[i]
                 );
@@ -1627,9 +1681,11 @@ mod tests {
             return;
         }
 
-        for &(m, k, n, with_bias) in &[
-            (64usize, 256usize, 128usize, false),
-            (113, 512, 131, true),
+        for &(pipe, tile_m, m, k, n, with_bias) in &[
+            (pipe_names::COOPMAT_GEMM_Q4K_64, 64usize, 64usize, 256usize, 128usize, false),
+            (pipe_names::COOPMAT_GEMM_Q4K_64, 64, 48, 512, 131, true),
+            (pipe_names::COOPMAT_GEMM_Q4K, 128, 128, 256, 128, false),
+            (pipe_names::COOPMAT_GEMM_Q4K, 128, 113, 512, 131, true),
         ] {
             let a_f32: Vec<f32> = (0..m * k)
                 .map(|i| (((i * 19 + 7) % 41) as f32 - 20.0) * 0.03)
@@ -1695,11 +1751,11 @@ mod tests {
             )
             .unwrap();
             dev.dispatch(
-                pipe_names::COOPMAT_GEMM_Q4K,
+                pipe,
                 set_mm,
                 &push_words(&[m as u32, k as u32, n as u32, u32::from(with_bias)]),
                 n.div_ceil(128) as u32,
-                m.div_ceil(64) as u32,
+                m.div_ceil(tile_m) as u32,
                 1,
                 ProfileStage::Mlp,
                 true,
@@ -1711,7 +1767,459 @@ mod tests {
                 let err = (f64::from(got[i]) - cpu_ref[i]).abs();
                 assert!(
                     err <= 3e-2,
-                    "coopmat_q4k ({m}x{k}x{n}, bias={with_bias}) idx {i}: got {} vs ref {} (err {err})",
+                    "{pipe} ({m}x{k}x{n}, bias={with_bias}) idx {i}: got {} vs ref {} (err {err})",
+                    got[i],
+                    cpu_ref[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coopmat_gemm_q6k_parity_if_supported() {
+        if !is_available() {
+            return;
+        }
+        let mut dev = VulkanFastDevice::new().expect("VulkanFastDevice::new");
+        if !dev.has_coopmat_q6k_gemm() {
+            eprintln!("coopmat_gemm_q6k skipped (coopmat_16x16x16_f16_f32=false on this GPU)");
+            return;
+        }
+
+        for &(pipe, tile_m, m, k, n, with_bias) in &[
+            (pipe_names::COOPMAT_GEMM_Q6K_64, 64usize, 64usize, 256usize, 128usize, false),
+            (pipe_names::COOPMAT_GEMM_Q6K_64, 64, 48, 512, 131, true),
+            (pipe_names::COOPMAT_GEMM_Q6K, 128, 128, 256, 128, false),
+            (pipe_names::COOPMAT_GEMM_Q6K, 128, 113, 512, 131, false),
+            (pipe_names::COOPMAT_GEMM_Q6K, 128, 113, 512, 131, true),
+        ] {
+            let a_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 19 + 7) % 41) as f32 - 20.0) * 0.03)
+                .collect();
+            let b_src: Vec<f32> = (0..n * k)
+                .map(|i| (((i * 17 + 5) % 37) as f32 - 18.0) * 0.025)
+                .collect();
+            let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.02 - 1.0).collect();
+
+            let mut a_q = vec![0.0f32; m * k];
+            for (i, &x) in a_f32.iter().enumerate() {
+                a_q[i] = cpu_f16_to_f32(f32_to_f16_bits(x));
+            }
+            let b_q6k_bytes = quantize_row_cpu(QuantType::Q6_K, &b_src).unwrap();
+            let mut b_deq = vec![0.0f32; n * k];
+            dequantize_row_cpu(QuantType::Q6_K, &b_q6k_bytes, &mut b_deq).unwrap();
+
+            let mut cpu_ref = vec![0.0f64; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut sum = 0.0f64;
+                    for kk in 0..k {
+                        sum += f64::from(a_q[r * k + kk]) * f64::from(b_deq[c * k + kk]);
+                    }
+                    if with_bias {
+                        sum += f64::from(bias[c]);
+                    }
+                    cpu_ref[r * n + c] = sum;
+                }
+            }
+
+            let padded_len = ((b_q6k_bytes.len() + 3) & !3) + 4;
+            let b_af32 = dev.alloc_device((m * k * 4) as u64).unwrap();
+            let b_af16 = dev.alloc_device((m * k * 2).max(16) as u64).unwrap();
+            let b_bq6k = dev.alloc_device((padded_len as u64).max(16)).unwrap();
+            let b_bias = dev.alloc_device((n * 4) as u64).unwrap();
+            let b_out = dev.alloc_device((m * n * 4) as u64).unwrap();
+            dev.upload_f32(&b_af32, &a_f32).unwrap();
+            dev.upload_buf_bytes(&b_bq6k, &b_q6k_bytes).unwrap();
+            dev.upload_f32(&b_bias, &bias).unwrap();
+
+            let set_cast = dev.alloc_descriptor_set(&[&b_af32, &b_af16]).unwrap();
+            let set_mm = dev
+                .alloc_linear_descriptor_set(
+                    &b_af16,
+                    &b_bq6k,
+                    if with_bias { Some(&b_bias) } else { None },
+                    &b_out,
+                    false,
+                )
+                .unwrap();
+
+            dev.begin_batch(false).unwrap();
+            let n_pairs = (m * k) / 2;
+            dev.dispatch(
+                pipe_names::CAST_F32_TO_F16,
+                set_cast,
+                &push_words(&[n_pairs as u32]),
+                n_pairs.div_ceil(256) as u32,
+                1,
+                1,
+                ProfileStage::Mlp,
+                false,
+            )
+            .unwrap();
+            dev.dispatch(
+                pipe,
+                set_mm,
+                &push_words(&[m as u32, k as u32, n as u32, u32::from(with_bias)]),
+                n.div_ceil(128) as u32,
+                m.div_ceil(tile_m) as u32,
+                1,
+                ProfileStage::Mlp,
+                true,
+            )
+            .unwrap();
+            dev.submit_batch_sync().unwrap();
+            let got = dev.download_f32(&b_out, m * n).unwrap();
+            for i in 0..m * n {
+                let err = (f64::from(got[i]) - cpu_ref[i]).abs();
+                assert!(
+                    err <= 3e-2,
+                    "{pipe} ({m}x{k}x{n}, bias={with_bias}) idx {i}: got {} vs ref {} (err {err})",
+                    got[i],
+                    cpu_ref[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_fast_rope_kv_append_parity() {
+        if !is_available() {
+            return;
+        }
+        let mut dev = VulkanFastDevice::new().expect("VulkanFastDevice::new");
+        let h_kv = 4usize;
+        let head_dim = 64usize;
+        let rope_dim = 64usize;
+        let max_seq = 32usize;
+        let pos_offset = 7usize;
+        let theta = 10_000.0f32;
+
+        for &is_f16 in &[true, false] {
+            for &interleaved in &[false, true] {
+                for &seq_len in &[1usize, 19usize] {
+                    let count = seq_len * h_kv * head_dim;
+                    let k_in: Vec<f32> = (0..count)
+                        .map(|i| (((i * 17 + 3) % 43) as f32 - 21.0) * 0.05)
+                        .collect();
+                    let v_in: Vec<f32> = (0..count)
+                        .map(|i| (((i * 13 + 9) % 37) as f32 - 18.0) * 0.04)
+                        .collect();
+
+                    let b_k_ref = dev.alloc_device((count * 4) as u64).unwrap();
+                    let b_k_fused = dev.alloc_device((count * 4) as u64).unwrap();
+                    let b_v = dev.alloc_device((count * 4) as u64).unwrap();
+                    let cache_u32_len = if is_f16 {
+                        h_kv * max_seq * (head_dim / 2)
+                    } else {
+                        h_kv * max_seq * head_dim
+                    };
+                    let b_kc_ref = dev.alloc_device((cache_u32_len * 4) as u64).unwrap();
+                    let b_vc_ref = dev.alloc_device((cache_u32_len * 4) as u64).unwrap();
+                    let b_kc_fused = dev.alloc_device((cache_u32_len * 4) as u64).unwrap();
+                    let b_vc_fused = dev.alloc_device((cache_u32_len * 4) as u64).unwrap();
+
+                    let zeros = vec![0u32; cache_u32_len];
+                    dev.upload_f32(&b_k_ref, &k_in).unwrap();
+                    dev.upload_f32(&b_k_fused, &k_in).unwrap();
+                    dev.upload_f32(&b_v, &v_in).unwrap();
+                    dev.upload_u32(&b_kc_ref, &zeros).unwrap();
+                    dev.upload_u32(&b_vc_ref, &zeros).unwrap();
+                    dev.upload_u32(&b_kc_fused, &zeros).unwrap();
+                    dev.upload_u32(&b_vc_fused, &zeros).unwrap();
+
+                    let set_rope = dev.alloc_descriptor_set(&[&b_k_ref]).unwrap();
+                    let set_kv_ref =
+                        dev.alloc_descriptor_set(&[&b_k_ref, &b_v, &b_kc_ref, &b_vc_ref]).unwrap();
+                    let set_fused = dev
+                        .alloc_descriptor_set(&[&b_k_fused, &b_v, &b_kc_fused, &b_vc_fused])
+                        .unwrap();
+
+                    let il_flag = u32::from(interleaved);
+                    let rope_gx = (seq_len * h_kv * (rope_dim / 2)).div_ceil(256) as u32;
+                    let kv_gx = rope_kv_append_dispatch_x(is_f16, seq_len, h_kv, head_dim);
+                    let kv_pipe = if is_f16 {
+                        pipe_names::KV_APPEND_F16
+                    } else {
+                        pipe_names::KV_APPEND_F32
+                    };
+                    let fused_pipe = if is_f16 {
+                        pipe_names::ROPE_KV_APPEND_F16
+                    } else {
+                        pipe_names::ROPE_KV_APPEND_F32
+                    };
+
+                    dev.begin_batch(false).unwrap();
+                    dev.dispatch(
+                        pipe_names::ROPE,
+                        set_rope,
+                        &push_words(&[
+                            seq_len as u32,
+                            h_kv as u32,
+                            head_dim as u32,
+                            rope_dim as u32,
+                            pos_offset as u32,
+                            theta.to_bits(),
+                            il_flag,
+                        ]),
+                        rope_gx,
+                        1,
+                        1,
+                        ProfileStage::RopeKv,
+                        false,
+                    )
+                    .unwrap();
+                    dev.dispatch(
+                        kv_pipe,
+                        set_kv_ref,
+                        &push_words(&[
+                            seq_len as u32,
+                            h_kv as u32,
+                            head_dim as u32,
+                            max_seq as u32,
+                            pos_offset as u32,
+                        ]),
+                        kv_gx,
+                        1,
+                        1,
+                        ProfileStage::RopeKv,
+                        true,
+                    )
+                    .unwrap();
+                    dev.dispatch(
+                        fused_pipe,
+                        set_fused,
+                        &push_words(&[
+                            seq_len as u32,
+                            h_kv as u32,
+                            head_dim as u32,
+                            rope_dim as u32,
+                            max_seq as u32,
+                            pos_offset as u32,
+                            theta.to_bits(),
+                            il_flag,
+                        ]),
+                        kv_gx,
+                        1,
+                        1,
+                        ProfileStage::RopeKv,
+                        false,
+                    )
+                    .unwrap();
+                    dev.submit_batch_sync().unwrap();
+
+                    let tol = if is_f16 { 1e-3f32 } else { 1e-5f32 };
+                    if is_f16 {
+                        let k_ref = dev.download_u32(&b_kc_ref, cache_u32_len).unwrap();
+                        let k_fus = dev.download_u32(&b_kc_fused, cache_u32_len).unwrap();
+                        let v_ref = dev.download_u32(&b_vc_ref, cache_u32_len).unwrap();
+                        let v_fus = dev.download_u32(&b_vc_fused, cache_u32_len).unwrap();
+                        for i in 0..cache_u32_len {
+                            for sh in [0u32, 16u32] {
+                                let kr = cpu_f16_to_f32(((k_ref[i] >> sh) & 0xFFFF) as u16);
+                                let kf = cpu_f16_to_f32(((k_fus[i] >> sh) & 0xFFFF) as u16);
+                                assert!(
+                                    (kr - kf).abs() <= tol,
+                                    "rope_kv_append_f16 K (il={interleaved}, s={seq_len}) u32[{i}] sh={sh}: {kf} vs {kr}"
+                                );
+                                let vr = cpu_f16_to_f32(((v_ref[i] >> sh) & 0xFFFF) as u16);
+                                let vf = cpu_f16_to_f32(((v_fus[i] >> sh) & 0xFFFF) as u16);
+                                assert!(
+                                    (vr - vf).abs() <= tol,
+                                    "rope_kv_append_f16 V (il={interleaved}, s={seq_len}) u32[{i}] sh={sh}: {vf} vs {vr}"
+                                );
+                            }
+                        }
+                    } else {
+                        let k_ref = dev.download_f32(&b_kc_ref, cache_u32_len).unwrap();
+                        let k_fus = dev.download_f32(&b_kc_fused, cache_u32_len).unwrap();
+                        let v_ref = dev.download_f32(&b_vc_ref, cache_u32_len).unwrap();
+                        let v_fus = dev.download_f32(&b_vc_fused, cache_u32_len).unwrap();
+                        for i in 0..cache_u32_len {
+                            assert!(
+                                (k_ref[i] - k_fus[i]).abs() <= tol,
+                                "rope_kv_append_f32 K (il={interleaved}, s={seq_len}) idx {i}: {} vs {}",
+                                k_fus[i],
+                                k_ref[i]
+                            );
+                            assert!(
+                                (v_ref[i] - v_fus[i]).abs() <= tol,
+                                "rope_kv_append_f32 V (il={interleaved}, s={seq_len}) idx {i}: {} vs {}",
+                                v_fus[i],
+                                v_ref[i]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_fast_flash_prefill_long_parity() {
+        if !is_available() {
+            return;
+        }
+        let mut dev = VulkanFastDevice::new().expect("VulkanFastDevice::new");
+
+        let seq_len = 257usize;
+        let pos_offset = 17usize;
+        let total_kv = pos_offset + seq_len;
+        let max_seq = 288usize;
+        let h_q = 4usize;
+        let h_kv = 2usize;
+        let head_dim = 64usize;
+        let sliding_window = 64usize;
+        let softcap = 30.0f32;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let q: Vec<f32> = (0..seq_len * h_q * head_dim)
+            .map(|i| (((i * 11 + 3) % 31) as f32 - 15.0) * 0.05)
+            .collect();
+        let k_all: Vec<f32> = (0..total_kv * h_kv * head_dim)
+            .map(|i| (((i * 7 + 5) % 29) as f32 - 14.0) * 0.04)
+            .collect();
+        let v_all: Vec<f32> = (0..total_kv * h_kv * head_dim)
+            .map(|i| (((i * 13 + 1) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+
+        let compute_ref = |round_f16: bool| -> Vec<f32> {
+            let mut out = vec![0.0f32; seq_len * h_q * head_dim];
+            let gqa = h_q / h_kv;
+            for s in 0..seq_len {
+                let kv_end = pos_offset + s + 1;
+                let kv_start = kv_end.saturating_sub(sliding_window);
+                for qh in 0..h_q {
+                    let kvh = qh / gqa;
+                    let q_off = (s * h_q + qh) * head_dim;
+                    let mut scores = Vec::with_capacity(kv_end - kv_start);
+                    let mut max_s = f64::NEG_INFINITY;
+                    for t in kv_start..kv_end {
+                        let mut dot = 0.0f64;
+                        let kv_off = (t * h_kv + kvh) * head_dim;
+                        for d_i in 0..head_dim {
+                            let raw_k = k_all[kv_off + d_i];
+                            let kf = if round_f16 {
+                                cpu_f16_to_f32(f32_to_f16_bits(raw_k))
+                            } else {
+                                raw_k
+                            };
+                            dot += f64::from(q[q_off + d_i]) * f64::from(kf);
+                        }
+                        let mut sc = dot * f64::from(scale);
+                        if softcap > 0.0 {
+                            sc = f64::from(softcap) * (sc / f64::from(softcap)).tanh();
+                        }
+                        if sc > max_s {
+                            max_s = sc;
+                        }
+                        scores.push(sc);
+                    }
+                    let mut sum_e = 0.0f64;
+                    for sc in &mut scores {
+                        *sc = (*sc - max_s).exp();
+                        sum_e += *sc;
+                    }
+                    for d_i in 0..head_dim {
+                        let mut acc = 0.0f64;
+                        for (idx, t) in (kv_start..kv_end).enumerate() {
+                            let raw_v = v_all[(t * h_kv + kvh) * head_dim + d_i];
+                            let vf = if round_f16 {
+                                cpu_f16_to_f32(f32_to_f16_bits(raw_v))
+                            } else {
+                                raw_v
+                            };
+                            acc += (scores[idx] / sum_e) * f64::from(vf);
+                        }
+                        out[q_off + d_i] = acc as f32;
+                    }
+                }
+            }
+            out
+        };
+        let ref_f16 = compute_ref(true);
+        let ref_f32 = compute_ref(false);
+
+        let b_q = dev.alloc_device((q.len() * 4) as u64).unwrap();
+        let b_kin = dev.alloc_device((k_all.len() * 4) as u64).unwrap();
+        let b_vin = dev.alloc_device((v_all.len() * 4) as u64).unwrap();
+        let kv_u32 = h_kv * max_seq * (head_dim / 2);
+        let kv_f32 = h_kv * max_seq * head_dim;
+        let b_kc16 = dev.alloc_device((kv_u32 * 4) as u64).unwrap();
+        let b_vc16 = dev.alloc_device((kv_u32 * 4) as u64).unwrap();
+        let b_kc32 = dev.alloc_device((kv_f32 * 4) as u64).unwrap();
+        let b_vc32 = dev.alloc_device((kv_f32 * 4) as u64).unwrap();
+        let b_out = dev.alloc_device((q.len() * 4) as u64).unwrap();
+        dev.upload_f32(&b_q, &q).unwrap();
+        dev.upload_f32(&b_kin, &k_all).unwrap();
+        dev.upload_f32(&b_vin, &v_all).unwrap();
+
+        let s_kv16 = dev.alloc_descriptor_set(&[&b_kin, &b_vin, &b_kc16, &b_vc16]).unwrap();
+        let s_kv32 = dev.alloc_descriptor_set(&[&b_kin, &b_vin, &b_kc32, &b_vc32]).unwrap();
+        let s_attn16 = dev.alloc_descriptor_set(&[&b_q, &b_kc16, &b_vc16, &b_out]).unwrap();
+        let s_attn32 = dev.alloc_descriptor_set(&[&b_q, &b_kc32, &b_vc32, &b_out]).unwrap();
+
+        dev.begin_batch(false).unwrap();
+        dev.dispatch(
+            pipe_names::KV_APPEND_F16,
+            s_kv16,
+            &push_words(&[total_kv as u32, h_kv as u32, head_dim as u32, max_seq as u32, 0]),
+            rope_kv_append_dispatch_x(true, total_kv, h_kv, head_dim),
+            1,
+            1,
+            ProfileStage::RopeKv,
+            false,
+        )
+        .unwrap();
+        dev.dispatch(
+            pipe_names::KV_APPEND_F32,
+            s_kv32,
+            &push_words(&[total_kv as u32, h_kv as u32, head_dim as u32, max_seq as u32, 0]),
+            rope_kv_append_dispatch_x(false, total_kv, h_kv, head_dim),
+            1,
+            1,
+            ProfileStage::RopeKv,
+            false,
+        )
+        .unwrap();
+        dev.submit_batch_sync().unwrap();
+
+        let attn_pc = push_words(&[
+            seq_len as u32,
+            h_q as u32,
+            h_kv as u32,
+            head_dim as u32,
+            max_seq as u32,
+            pos_offset as u32,
+            sliding_window as u32,
+            scale.to_bits(),
+            softcap.to_bits(),
+        ]);
+        for (pipe, set, cpu_ref, tol) in [
+            (pipe_names::ATTN_F16, s_attn16, &ref_f16, 2e-3f32),
+            (pipe_names::ATTN_F16_128, s_attn16, &ref_f16, 2e-3f32),
+            (pipe_names::ATTN_F32, s_attn32, &ref_f32, 1e-4f32),
+            (pipe_names::ATTN_F32_128, s_attn32, &ref_f32, 1e-4f32),
+        ] {
+            dev.begin_batch(false).unwrap();
+            dev.dispatch(
+                pipe,
+                set,
+                &attn_pc,
+                h_q as u32,
+                seq_len as u32,
+                1,
+                ProfileStage::Attention,
+                false,
+            )
+            .unwrap();
+            dev.submit_batch_sync().unwrap();
+            let got = dev.download_f32(&b_out, q.len()).unwrap();
+            for i in 0..q.len() {
+                let err = (got[i] - cpu_ref[i]).abs();
+                assert!(
+                    err <= tol,
+                    "{pipe} (S={seq_len}, pos={pos_offset}) idx {i}: got {} vs ref {} (err {err}, tol {tol})",
                     got[i],
                     cpu_ref[i]
                 );

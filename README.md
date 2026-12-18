@@ -38,30 +38,30 @@ All discrete-GPU numbers below were measured directly on **NVIDIA Tesla T4** (`1
 
 ### 1. End-to-End LLM Inference vs. `llama.cpp` Vulkan (`b13171`) on 1× Tesla T4
 
-Both runtimes evaluated warm with `Q4_K_M` GGUF weights and `F16` KV-cache (`S = 113` prompt tokens for `hc4x`; `llama-bench -ngl 99 -sm none -mg 0 -p 128 -n 64 -r 3` for `llama.cpp` Vulkan):
+Both runtimes evaluated warm with `Q4_K_M` GGUF weights and `F16` KV-cache (`S = 113` prompt tokens for `hc4x`, honest race-free `a530cdb` baseline; Milestone X1 Tesla T4 numbers will replace these after Colab verification):
 
 | Model (`Q4_K_M`, `F16` KV) | `hc4x` Vulkan-Fast (GPU-Only) | `llama.cpp` Vulkan (`b13171`) | Verdict |
 | :--- | :---: | :---: | :--- |
-| **Qwen2.5-1.5B Decode (`1,116 MiB`)** | **`133.8–138.5 tok/s`** (`6.69 ms/tok` GPU = `149.5 tok/s`) | `138.0 tok/s` | **`1.00×` parity** |
-| **Qwen3-4B Decode (`2,664 MiB`)** | **`64.7 tok/s`** (`14.53 ms/tok` GPU = `68.8 tok/s`) | `57.9 tok/s` | **`1.12×` (+12% faster Decode)** |
-| **Qwen2.5-1.5B Prefill (`S=113` warm)** | **`2,422.3–2,435.9 tok/s`** (`47 ms`; GPU `0.34 ms/tok` = `2,941 tok/s`) | `2,612.8 tok/s` avg (`3,504` warm) | `0.93×` avg / `0.84×` warm (`5.1×` over non-CoopMat) |
-| **Qwen3-4B Prefill (`S=113` warm)** | **`958.3 tok/s`** (`118 ms`; GPU `0.97 ms/tok` = `1,031 tok/s`) | `1,619.7 tok/s` (`NV_coopmat2`) | `0.59×` wall / `0.64×` GPU |
+| **Qwen2.5-1.5B Decode (`1,116 MiB`)** | **`133.8–140.9 tok/s`** (`6.55 ms/tok` GPU = `152.7 tok/s`, `cpu_enc=0.51 ms`) | `144.3 tok/s` | `0.93×–0.98×` |
+| **Qwen3-4B Decode (`2,664 MiB`)** | **`66.1 tok/s`** (`14.21 ms/tok` GPU = `70.4 tok/s`, `cpu_enc=0.73 ms`) | `61.1 tok/s` | **`1.08×` (+8% faster Decode)** |
+| **Qwen2.5-1.5B Prefill (`S=113` warm)** | **`2,490.8 tok/s`** (GPU `0.33 ms/tok` = `3,030 tok/s`) | `3,040.1 tok/s` | `0.82×` wall / `1.00×` GPU (`5.3×` over non-CoopMat) |
+| **Qwen3-4B Prefill (`S=113` warm)** | **`958.4–967.2 tok/s`** (GPU `0.94 ms/tok`) | `1,729.7 tok/s` (`NV_coopmat2`) | `0.56×` wall |
 
-**Tensor Core A/B Proof (1× Tesla T4, Qwen2.5-1.5B-Q4_K_M):** Pure-Rust `VK_KHR_cooperative_matrix` fused `Q4_K` boosts warm Prefill from `473.8 tok/s` (`HC4X_DISABLE_COOPMAT=1`) to **`2,422.3–2,435.9 tok/s` (`5.1×` speedup)** with zero `glslang` or C++ shader compiler dependencies.
+**Tensor Core A/B Proof (1× Tesla T4, Qwen2.5-1.5B-Q4_K_M):** Pure-Rust `VK_KHR_cooperative_matrix` fused `Q4_K` boosts warm Prefill from `473.8 tok/s` (`HC4X_DISABLE_COOPMAT=1`) to **`2,490.8 tok/s` (`5.3×` speedup)** with zero `glslang` or C++ shader compiler dependencies.
 
 **Consumer iGPU Proof (Intel UHD Graphics 620, Windows `x86_64`, Vulkan `1.3.215`, `dp4a=true`, `coopmat=false`):** `SmolLM2-135M-Instruct` (`301 MiB` VRAM, `F16` KV) runs at **`213.6–234.8 tok/s` Prefill** and **`43.1 tok/s` Decode** (`1.81×` faster than the earlier `wgpu` baseline at `23.8 tok/s`).
 
-### 2. Bare-Metal `dp4a` & `VK_KHR_cooperative_matrix` Kernels (1× Tesla T4)
+### 2. Bare-Metal `dp4a` & `VK_KHR_cooperative_matrix` Kernels (1× Tesla T4, Honest Non-Zero `a530cdb` Baseline)
 
 | Kernel | Shape / Mode | Latency | Throughput |
 | :--- | :---: | :---: | :---: |
-| **`Vulkan-Fast` Q4_K `dp4a` GEMV** | `1×4096×4096` (`Q8_1 × Q4_K`) | `~0.050 ms` | **`189.8 GB/s` (`3.07×` vs F16)** |
-| **`Vulkan-Fast` Q4_0 `dp4a` GEMV** | `1×4096×4096` (`Q8_1 × Q4_0`) | `~0.053 ms` | **`179.0 GB/s`** |
-| **`Vulkan-Fast` Q8_0 `dp4a` GEMV** | `1×4096×4096` (`Q8_1 × Q8_0`) | `~0.092 ms` | **`194.0 GB/s`** |
-| **`Vulkan-Fast` Q6_K `dp4a` GEMV** | `1×4096×4096` (`Q8_1 × Q6_K`) | `~0.080 ms` | **`171.4 GB/s`** |
+| **`Vulkan-Fast` Q4_K `dp4a` GEMV** | `1×4096×4096` (`Q8_1 × Q4_K`) | — | **`159.9 GB/s`** |
+| **`Vulkan-Fast` Q4_0 `dp4a` GEMV** | `1×4096×4096` (`Q8_1 × Q4_0`) | — | **`149.5 GB/s`** |
+| **`Vulkan-Fast` Q8_0 `dp4a` GEMV** | `1×4096×4096` (`Q8_1 × Q8_0`) | — | **`172.4 GB/s`** |
+| **`Vulkan-Fast` Q6_K `dp4a` GEMV** | `1×4096×4096` (`Q8_1 × Q6_K`) | — | **`126.6 GB/s`** |
 | **`Vulkan-Fast` / `wgpu` F16 GEMV** | `1×4096×4096` | `0.169 ms` / `0.16 ms` | `198.75 GB/s` / `216.1–227.6 GB/s` |
-| **`Vulkan-Fast` CoopMat Q4_K GEMM** | `128×4096×4096` (fused SMEM) | `~0.23 ms` | **`18.82 TFLOP/s`** |
-| **`Vulkan-Fast` CoopMat F16 GEMM** | `2048×2048×2048` (double-buffered) | `~1.44 ms` | **`11.91 TFLOP/s`** |
+| **`Vulkan-Fast` CoopMat Q4_K GEMM** | `128×4096×4096` (fused SMEM) | `0.30 ms` | **`14.14 TFLOP/s` (`41.4 GB/s`)** |
+| **`Vulkan-Fast` CoopMat F16 GEMM** | `2048×2048×2048` (double-buffered) | `1.86 ms` | **`9.25 TFLOP/s`** |
 
 ### 3. 2× Tesla T4 Collectives (`HOST_SHARED_DMA` vs. NCCL SHM) & PyTorch Comparisons (Kaggle Virtualized)
 

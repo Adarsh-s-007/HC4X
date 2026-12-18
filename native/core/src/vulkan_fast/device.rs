@@ -445,7 +445,7 @@ fn probe_physical_device(
                     if coopmat_hw_enabled
                         && supports_f16_shader
                         && supports_16bit_storage
-                        && subgroup_size == 32
+                        && (subgroup_size == 32 || subgroup_size == 64)
                         && p.m_size == 16
                         && p.n_size == 16
                         && p.k_size == 16
