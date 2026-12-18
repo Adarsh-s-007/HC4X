@@ -24,6 +24,15 @@ pub mod vulkan_fast {
 
 use std::sync::Arc;
 
+/// Reads `primary` environment variable first, falling back to `legacy` if unset or empty.
+#[inline]
+pub(crate) fn env_alias(primary: &str, legacy: &str) -> Option<String> {
+    std::env::var(primary)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var(legacy).ok())
+}
+
 pub use collective::backend::{
     DeviceProfileC, LinkInfo, TRANSPORT_HOST_SHARED_DMA, TRANSPORT_HOST_STAGED, TRANSPORT_PEER_TO_PEER,
 };

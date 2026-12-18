@@ -48,6 +48,9 @@ pub fn run_full(op: ReduceOp, load: Load, id_a: TensorId, id_b: TensorId, id_out
     if length == 0 {
         return Err(Hc4jError::InvalidParam("reduction over an empty tensor"));
     }
+    if op == ReduceOp::Mean && length > u64::from(u32::MAX) {
+        return Err(Hc4jError::Unsupported("mean reduction exceeds u32 element count limit"));
+    }
     let mgr = manager()?;
     let engine = mgr.engine();
     check_elements(id_a, length)?;
@@ -116,7 +119,11 @@ pub fn run_full(op: ReduceOp, load: Load, id_a: TensorId, id_b: TensorId, id_out
         }
 
         // Pass 2: one workgroup strides over every partial.
-        let count = if op == ReduceOp::Mean { u32::try_from(length).unwrap_or(u32::MAX) } else { 0 };
+        let count = if op == ReduceOp::Mean {
+            u32::try_from(length).map_err(|_| Hc4jError::Unsupported("mean reduction exceeds u32 element count limit"))?
+        } else {
+            0
+        };
         let uniform = rec.uniform(&params_bytes([partials_total, count, 0, 0]))?;
         let bg = bind_group(
             engine,
@@ -257,16 +264,37 @@ pub fn run_axis_reduce_f32(
     if outer == 0 || axis_size == 0 || inner == 0 {
         return Err(Hc4jError::InvalidParam("outer, axis_size, and inner must be non-zero"));
     }
+    if id_a == id_out {
+        return Err(Hc4jError::InvalidParam("axis reduction output must not alias input"));
+    }
     if inner == 1 {
         return run_rows(op, Load::Value, id_a, 0, id_out, outer, axis_size);
     }
 
     let mgr = manager()?;
     let engine = mgr.engine();
-    let total_elements = u64::from(outer) * u64::from(axis_size) * u64::from(inner);
+    let total_elements = u64::from(outer)
+        .checked_mul(u64::from(axis_size))
+        .and_then(|v| v.checked_mul(u64::from(inner)))
+        .ok_or(Hc4jError::InvalidParam("axis reduction element count overflows"))?;
+    let in_bytes = total_elements
+        .checked_mul(4)
+        .ok_or(Hc4jError::InvalidParam("axis reduction input bytes overflow"))?;
     check_elements(id_a, total_elements)?;
-    let total_outputs = u64::from(outer) * u64::from(inner);
+    let total_outputs = u64::from(outer)
+        .checked_mul(u64::from(inner))
+        .ok_or(Hc4jError::InvalidParam("axis reduction output count overflows"))?;
+    let out_bytes = total_outputs
+        .checked_mul(4)
+        .ok_or(Hc4jError::InvalidParam("axis reduction output bytes overflow"))?;
     check_elements(id_out, total_outputs)?;
+    if in_bytes > engine.limits.max_storage_buffer_binding_size
+        || out_bytes > engine.limits.max_storage_buffer_binding_size
+    {
+        return Err(Hc4jError::Unsupported(
+            "axis reduction operand exceeds the storage-binding limit",
+        ));
+    }
 
     let resident = mgr.acquire_resident(&[id_a, id_out])?;
     let (a, out) = (&resident.spans[0], &resident.spans[1]);
@@ -299,16 +327,37 @@ pub fn run_axis_argmax(
     if outer == 0 || axis_size == 0 || inner == 0 {
         return Err(Hc4jError::InvalidParam("outer, axis_size, and inner must be non-zero"));
     }
+    if id_a == id_out {
+        return Err(Hc4jError::InvalidParam("axis argmax output must not alias input"));
+    }
     if inner == 1 {
         return run_row_argmax(id_a, id_out, outer, axis_size, largest);
     }
 
     let mgr = manager()?;
     let engine = mgr.engine();
-    let total_elements = u64::from(outer) * u64::from(axis_size) * u64::from(inner);
+    let total_elements = u64::from(outer)
+        .checked_mul(u64::from(axis_size))
+        .and_then(|v| v.checked_mul(u64::from(inner)))
+        .ok_or(Hc4jError::InvalidParam("axis argmax element count overflows"))?;
+    let in_bytes = total_elements
+        .checked_mul(4)
+        .ok_or(Hc4jError::InvalidParam("axis argmax input bytes overflow"))?;
     check_elements(id_a, total_elements)?;
-    let total_outputs = u64::from(outer) * u64::from(inner);
+    let total_outputs = u64::from(outer)
+        .checked_mul(u64::from(inner))
+        .ok_or(Hc4jError::InvalidParam("axis argmax output count overflows"))?;
+    let out_bytes = total_outputs
+        .checked_mul(4)
+        .ok_or(Hc4jError::InvalidParam("axis argmax output bytes overflow"))?;
     check_elements(id_out, total_outputs)?;
+    if in_bytes > engine.limits.max_storage_buffer_binding_size
+        || out_bytes > engine.limits.max_storage_buffer_binding_size
+    {
+        return Err(Hc4jError::Unsupported(
+            "axis argmax operand exceeds the storage-binding limit",
+        ));
+    }
 
     let resident = mgr.acquire_resident(&[id_a, id_out])?;
     let (a, out) = (&resident.spans[0], &resident.spans[1]);

@@ -9,6 +9,7 @@ Welcome to the official documentation for **`hc4x`** (`CH-Abhinav/HC4X`) — the
 | Document | Focus |
 | :--- | :--- |
 | [Getting Started](guide/getting-started.md) | Install & first GPU compute across `hc4x` CLI, Rust, Java 25, and Python |
+| [How `hc4x` Works](guide/how-hc4x-works.md) | 5-minute visual architecture tour (dual-path `ash`/`wgpu`, 3-tier spilling, Tensor Cores, optimizer & C99 ABI) |
 | [Tensors, DTypes & Views](guide/tensors-and-views.md) | `f32`/`i32`/`f16`, atomic ref-counted handles, slicing, broadcasting, aliasing safety, `GpuScope`, zero-copy `MemorySegment` & NumPy |
 | [Quantization & GGUF](guide/quantization-and-gguf.md) | `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K` layouts, GGUF v2/v3, fused GEMV/GEMM & `QuantizedTensor` across Rust/Java/Python |
 | [CLI & OpenAI Server](guide/cli-and-openai-server.md) | `hc4x run`, `hf://` pulls, `hc4x serve` (Open WebUI / Cline / Cursor / `curl` SSE), `hc4x bench`, `hc4x info` |
@@ -32,7 +33,7 @@ Welcome to the official documentation for **`hc4x`** (`CH-Abhinav/HC4X`) — the
 | [Rust API (`hc4rs` & `hc4x-llm`)](reference/api-rust.md) | Safe Rust tensors, kernels, collectives, optimizer, GGUF/Safetensors loaders & LLM runner |
 | [Python API (`hc4py`)](reference/api-python.md) | `hc4py` modules, `Tensor`, `QuantizedTensor`, `FusedExpr`, `Collective`, `optimizer` |
 | [C99 ABI Reference](reference/c-abi-reference.md) | All 116 functions, 13 `#[repr(C)]` structs & status codes in `native/include/hc4x.h` |
-| [Performance & Benchmarks](reference/performance.md) | Verified 2× Tesla T4 vs. PyTorch/NCCL/cuBLAS, Intel UHD 620 DX12, Lavapipe & JMH methodology |
+| [Performance & Benchmarks](reference/performance.md) | `hc4x` vs. `llama.cpp` Vulkan (`b13171`) parity on 1× T4, 2× T4 collectives vs. NCCL/PyTorch, Intel UHD 620 & JMH |
 
 ## Contributing (`docs/contributing/`)
 

@@ -1736,6 +1736,74 @@ fn compare_and_where_gpu_test() {
 }
 
 #[test]
+fn where_contiguous_odd_len_and_strided_broadcast_gpu_test() {
+    let Some(_gpu) = gpu() else { return };
+
+    // 1. Contiguous non-multiple-of-4 length (1003) exercising vec4 + tail path via run_contiguous
+    let n = 1003usize;
+    let cond: Vec<i32> = (0..n).map(|i| if i % 3 == 0 { 1 } else { 0 }).collect();
+    let x: Vec<f32> = (0..n).map(|i| (i as f32) * 1.5 + 1.0).collect();
+    let y: Vec<f32> = (0..n).map(|i| -(i as f32) - 2.0).collect();
+
+    let id_c = upload_i32(&cond);
+    let id_x = upload(&x);
+    let id_y = upload(&y);
+    let id_out = hc4j_gpu_alloc(n);
+
+    let s = unsafe {
+        dispatch_where(
+            id_c, id_x, id_y, id_out, 0,
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+            n, 1, 0, 1,
+        )
+    };
+    assert_eq!(s, 0);
+    let got = download(id_out, n);
+    for i in 0..n {
+        let exp = if cond[i] != 0 { x[i] } else { y[i] };
+        assert_eq!(got[i], exp, "contiguous where mismatch at {i}");
+    }
+    free(id_c);
+    free(id_x);
+    free(id_y);
+    free(id_out);
+
+    // 2. Strided broadcasted where: cond [3, 1] (stride [1, 0]), x [3, 4], y [1, 4] (stride [0, 1]) -> [3, 4]
+    let bc_cond = [1i32, 0, 1];
+    let bc_x: Vec<f32> = (0..12).map(|i| 100.0 + i as f32).collect();
+    let bc_y = [-1.0f32, -2.0, -3.0, -4.0];
+    let id_bc = upload_i32(&bc_cond);
+    let id_bx = upload(&bc_x);
+    let id_by = upload(&bc_y);
+    let id_bo = hc4j_gpu_alloc(12);
+
+    let shape = [3u32, 4];
+    let s_c = [1u32, 0];
+    let s_x = [4u32, 1];
+    let s_y = [0u32, 1];
+    let s_o = [4u32, 1];
+    let s2 = unsafe {
+        dispatch_where(
+            id_bc, id_bx, id_by, id_bo, 2,
+            shape.as_ptr(), s_c.as_ptr(), s_x.as_ptr(), s_y.as_ptr(), s_o.as_ptr(),
+            12, 0, 0, 1,
+        )
+    };
+    assert_eq!(s2, 0);
+    let got_bc = download(id_bo, 12);
+    for r in 0..3 {
+        for c in 0..4 {
+            let exp = if bc_cond[r] != 0 { bc_x[r * 4 + c] } else { bc_y[c] };
+            assert_eq!(got_bc[r * 4 + c], exp, "strided where mismatch at ({r},{c})");
+        }
+    }
+    free(id_bc);
+    free(id_bx);
+    free(id_by);
+    free(id_bo);
+}
+
+#[test]
 fn cast_gpu_test() {
     let Some(_gpu) = gpu() else { return };
     let f_data = vec![-2.9f32, -0.1, 0.0, 3.4, 7.8];

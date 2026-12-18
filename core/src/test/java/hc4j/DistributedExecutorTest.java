@@ -912,6 +912,76 @@ class DistributedExecutorTest {
                 assertThrowsWithMessage(IllegalArgumentException.class,
                         () -> SplitKvSession.open(ring, rolePlan, numHeads, numKvHeads, headDim, kF16, vActive),
                         "SplitKvSession requires f32 KV caches");
+
+                // RolePlan assignment sum mismatch guard (5 + 4 != 10 totalTokens)
+                RolePlan badAssignPlan = new RolePlan(
+                        new WorkloadPlan(0, List.of(), List.of(), 0.0, 0.0, 0.0),
+                        List.of(new SplitKvAssignment(0, DeviceRole.TENSOR_PARALLEL, 5, 0.0, 0.0, 0.0, 0L),
+                                new SplitKvAssignment(1, DeviceRole.SPLIT_KV_RECLAIMED, 4, 0.0, 0.0, 0.0, 0L)),
+                        0.0, 0.0, totalTokens, 1, false, "BadAssignSum");
+                assertThrowsWithMessage(IllegalArgumentException.class,
+                        () -> SplitKvSession.open(ring, badAssignPlan, numHeads, numKvHeads, headDim, kActive, vActive),
+                        "splitKvAssignments sum");
+            }
+
+            // DistributedMlpSession: prefill M=64 followed by M=1 decode uses dedicated bufYDecode with exact parity
+            int prefillM = 64;
+            int dIn = 8;
+            int h = 16;
+            int dOut = 8;
+            float[] wgData = generateDeterministicFloats(h * dIn, 1301);
+            float[] wuData = generateDeterministicFloats(h * dIn, 1302);
+            float[] wdData = generateDeterministicFloats(dOut * h, 1303);
+            WorkloadPlan plan = new WorkloadPlan(
+                    h,
+                    List.of(new ShardAllocation(0, 8, 0.5, 0.0, 0L, false),
+                            new ShardAllocation(1, 8, 0.5, 0.0, 0L, false)),
+                    List.of(0, 1),
+                    0.0, 0.0, 0.0);
+            try (Tensor wg = Tensor.fromArray(wgData, h, dIn);
+                 Tensor wu = Tensor.fromArray(wuData, h, dIn);
+                 Tensor wd = Tensor.fromArray(wdData, dOut, h);
+                 DistributedMlpSession mlp = DistributedMlpSession.openSwiglu(ring, plan, wg, wu, wd, true)) {
+
+                float[] prefillXData = generateDeterministicFloats(prefillM * dIn, 1304);
+                try (Tensor prefillX = Tensor.fromArray(prefillXData, prefillM, dIn);
+                     Tensor prefillOut = mlp.forward(prefillX)) {
+                    assertEquals(prefillM, prefillOut.getShape()[0]);
+                }
+
+                // Morph multiple times to verify no off-heap leak or handle issue
+                WorkloadPlan altPlan = new WorkloadPlan(
+                        h,
+                        List.of(new ShardAllocation(0, 12, 0.75, 0.0, 0L, false),
+                                new ShardAllocation(1, 4, 0.25, 0.0, 0L, false)),
+                        List.of(0, 1),
+                        0.0, 0.0, 0.0);
+                mlp.morph(altPlan);
+                mlp.morph(plan);
+
+                float[] decodeXData = generateDeterministicFloats(dIn, 1305);
+                float[] refDecode = new float[dOut];
+                float[] hid = new float[h];
+                for (int j = 0; j < h; j++) {
+                    float gSum = 0.0f;
+                    float uSum = 0.0f;
+                    for (int p = 0; p < dIn; p++) {
+                        gSum += decodeXData[p] * wgData[j * dIn + p];
+                        uSum += decodeXData[p] * wuData[j * dIn + p];
+                    }
+                    hid[j] = applyActivation(gSum, Activation.SILU) * uSum;
+                }
+                for (int c = 0; c < dOut; c++) {
+                    float dSum = 0.0f;
+                    for (int j = 0; j < h; j++) {
+                        dSum += hid[j] * wdData[c * h + j];
+                    }
+                    refDecode[c] = dSum;
+                }
+                try (Tensor decodeX = Tensor.fromArray(decodeXData, 1, dIn);
+                     Tensor decodeOut = mlp.forward(decodeX)) {
+                    TestAssertions.assertArrayClose(refDecode, decodeOut.toFloatArray(), 1e-4f, 1e-4f);
+                }
             }
         }
     }

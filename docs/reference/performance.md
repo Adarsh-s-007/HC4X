@@ -21,28 +21,28 @@ hc4x run <model.gguf> --kv-dtype f16 --max-tokens 64 --warmup --profile --prompt
 
 | Model | Stage | `hc4x` Vulkan-Fast (Wall / GPU-Only) | `llama.cpp` Vulkan (`b13171`) | `hc4x` / `llama.cpp` | Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`Qwen2.5-1.5B-Q4_K_M`** (`1,116 MiB` VRAM) | **Decode (TG)** | **`138.2 tok/s`** (`6.69 ms/tok` GPU = `149.5 tok/s`) | `138.0 tok/s` | **`1.00×` (Parity)** | Static descriptor sets + `Q8_1 × Q4_K`/`Q6_K` `OpSDot` + fused `res_next_norm` |
-| **`Qwen3-4B-Q4_K_M`** (`2,664 MiB` VRAM) | **Decode (TG)** | **`64.5 tok/s`** (`14.53 ms/tok` GPU = `68.8 tok/s`) | `57.6 tok/s` | **`1.12×` (+12% Faster)** | Coalesced warp-per-token `gqa_decode_attn` + `dp4a` GEMV + coalesced barriers |
-| **`Qwen2.5-1.5B-Q4_K_M`** (`S = 113` warm) | **Prefill (PP)** | `2,421.7 tok/s` (`47 ms` wall; GPU `0.34 ms/tok` = `2,941 tok/s`) | `2,612.8 tok/s` avg (`3,504 tok/s` warm) | `0.93×` avg / `0.84×` warm | Pure-Rust SPIR-V 1.6 `VK_KHR_cooperative_matrix` fused `Q4_K` (`coopmat_gemm_q4k`) |
-| **`Qwen3-4B-Q4_K_M`** (`S = 113` warm) | **Prefill (PP)** | `938.0 tok/s` (`120 ms` wall; GPU `0.97 ms/tok` = `1,031 tok/s`) | `1,619.7 tok/s` | `0.58×` wall / `0.64×` GPU | `llama.cpp` uses NVIDIA-specific `VK_NV_cooperative_matrix2` on Turing+ |
+| **`Qwen2.5-1.5B-Q4_K_M`** (`1,116 MiB` VRAM) | **Decode (TG)** | **`133.8–138.5 tok/s`** (`6.69 ms/tok` GPU = `149.5 tok/s`) | `138.0 tok/s` | **`1.00×` (Parity)** | Static descriptor sets + `Q8_1 × Q4_K`/`Q6_K` `OpSDot` + fused `res_next_norm` |
+| **`Qwen3-4B-Q4_K_M`** (`2,664 MiB` VRAM) | **Decode (TG)** | **`64.7 tok/s`** (`14.53 ms/tok` GPU = `68.8 tok/s`) | `57.9 tok/s` | **`1.12×` (+12% Faster)** | Coalesced warp-per-token `gqa_decode_attn` + `dp4a` GEMV + coalesced barriers |
+| **`Qwen2.5-1.5B-Q4_K_M`** (`S = 113` warm) | **Prefill (PP)** | **`2,422.3–2,435.9 tok/s`** (`47 ms` wall; GPU `0.34 ms/tok` = `2,941 tok/s`) | `2,612.8 tok/s` avg (`3,504 tok/s` warm) | `0.93×` avg / `0.84×` warm | Pure-Rust SPIR-V 1.6 `VK_KHR_cooperative_matrix` fused `Q4_K` (`coopmat_gemm_q4k`) |
+| **`Qwen3-4B-Q4_K_M`** (`S = 113` warm) | **Prefill (PP)** | **`958.3 tok/s`** (`118 ms` wall; GPU `0.97 ms/tok` = `1,031 tok/s`) | `1,619.7 tok/s` | `0.59×` wall / `0.64×` GPU | `llama.cpp` uses NVIDIA-specific `VK_NV_cooperative_matrix2` on Turing+ |
 
 ### Tensor Core A/B Ablation (`HC4X_DISABLE_COOPMAT`)
 
 | Model | Prefill (`HC4X_DISABLE_COOPMAT=1`, WGSL Tiled) | Prefill (`VK_KHR_cooperative_matrix` Fused `Q4_K`) | Speedup |
 | :--- | :---: | :---: | :---: |
-| **`Qwen2.5-1.5B-Q4_K_M`** (`S = 113`) | `473.8 tok/s` | **`2,421.7 tok/s`** | **`5.11×` faster** |
+| **`Qwen2.5-1.5B-Q4_K_M`** (`S = 113`) | `473.8 tok/s` | **`2,422.3–2,435.9 tok/s`** | **`5.1×` faster** |
 
 ### Bare-Metal `ash` (`vulkan_fast`) Micro-Benchmarks (1× Tesla T4)
 
 | Kernel | Shape / Configuration | Latency | Bandwidth / Compute |
 | :--- | :--- | :---: | :---: |
 | `vulkan_fast` `F16` GEMV (`1×4096×4096`) | Coalesced `vec2<u32>` loads | `0.169 ms` | `198.75 GB/s` (`wgpu` `216.1–227.6 GB/s`) |
-| `vulkan_fast` `Q8_0` `dp4a` GEMV | `Q8_1` × `Q8_0` `OpSDot` | `0.104 ms` | `171.8–177.8 GB/s` |
-| `vulkan_fast` `Q4_K` `dp4a` GEMV | `WG_SIZE=64, N_ROWS=4`, `vec4<u32>` loads | **`0.060 ms`** | **`156.8 GB/s` (`2.58×` vs F16)** |
-| `vulkan_fast` `Q6_K` `dp4a` GEMV | `16` lanes/super-block, `0x01010101u` trick | `0.103 ms` | **`134.2 GB/s`** |
-| `vulkan_fast` `Q4_0` `dp4a` GEMV | `WG_SIZE=128, N_ROWS=2`, `OpSDot` | `0.062 ms` | **`151.7 GB/s`** |
-| `vulkan_fast` CoopMat `F16` GEMM | `2048×2048×2048`, double-buffered SMEM | `1.49 ms` | **`11.54 TFLOP/s`** |
-| `vulkan_fast` CoopMat `Q4_K` GEMM | `128×4096×4096`, direct `Q4_K` → `sh_b` | **`0.26 ms`** | **`16.74 TFLOP/s` (`49.0 GB/s`)** |
+| `vulkan_fast` `Q8_0` `dp4a` GEMV | `Q8_1` × `Q8_0` `OpSDot` | `~0.092 ms` | **`194.0 GB/s`** |
+| `vulkan_fast` `Q4_K` `dp4a` GEMV | `WG_SIZE=64, N_ROWS=4`, `vec4<u32>` loads | **`~0.050 ms`** | **`189.8 GB/s` (`3.07×` vs F16)** |
+| `vulkan_fast` `Q6_K` `dp4a` GEMV | `16` lanes/super-block, `0x01010101u` trick | `~0.080 ms` | **`171.4 GB/s`** |
+| `vulkan_fast` `Q4_0` `dp4a` GEMV | `WG_SIZE=128, N_ROWS=2`, `OpSDot` | `~0.053 ms` | **`179.0 GB/s`** |
+| `vulkan_fast` CoopMat `F16` GEMM | `2048×2048×2048`, double-buffered SMEM | `~1.44 ms` | **`11.91 TFLOP/s`** |
+| `vulkan_fast` CoopMat `Q4_K` GEMM | `128×4096×4096`, direct `Q4_K` → `sh_b` | **`~0.23 ms`** | **`18.82 TFLOP/s`** |
 
 ---
 

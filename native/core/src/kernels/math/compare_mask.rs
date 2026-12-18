@@ -5,7 +5,7 @@ use crate::engine::error::{Hc4jError, Hc4jResult};
 use crate::engine::get_engine;
 use crate::kernels::elementwise::{
     BinaryStrided, TernaryElemDims, TernaryStrided, check_contiguous_length, prune_strided_layout,
-    run_binary_elementwise, run_strided,
+    run_binary_elementwise, run_contiguous, run_strided,
 };
 use crate::kernels::math::arithmetic::DataType;
 use crate::memory::TensorId;
@@ -369,19 +369,21 @@ pub fn run_where(
     match strided {
         None => {
             check_contiguous_length(id_out, length)?;
-            let dims = TernaryElemDims {
-                params: [length_u32, 1, 0, 0],
-                shape: [1; 8],
-                strides_cond: [0; 8],
-                strides_x: [0; 8],
-                strides_y: [0; 8],
-                strides_out: [0; 8],
-            };
-            run_strided(
+            run_contiguous(
                 &pipeline,
-                &[id_cond, id_x, id_y, id_out],
-                bytemuck::bytes_of(&dims),
-                length as u64,
+                &|tile_len| {
+                    bytemuck::bytes_of(&TernaryElemDims {
+                        params: [tile_len, 1, 0, 0],
+                        shape: [1; 8],
+                        strides_cond: [0; 8],
+                        strides_x: [0; 8],
+                        strides_y: [0; 8],
+                        strides_out: [0; 8],
+                    })
+                    .to_vec()
+                },
+                &[id_cond, id_x, id_y],
+                id_out,
             )
         }
         Some((shape, strides_cond, strides_x, strides_y, strides_out)) => {

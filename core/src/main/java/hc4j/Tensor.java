@@ -2457,7 +2457,7 @@ public class Tensor implements AutoCloseable {
         if (this.dim() <= 2 && other.dim() <= 2) {
             return MatmulOps.matmul(this, other, res, false, false);
         } else {
-            return BatchedMatmulOps.batchedMatmul(this, other, res, false, false);
+            return BatchedMatmulOps.batchedMatmul(this, other, res);
         }
     }
 

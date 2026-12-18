@@ -20,10 +20,12 @@ import hc4j.DType;
 import hc4j.GpuScope;
 import hc4j.Tensor;
 import hc4j.internal.collective.CpuFallbackKernels;
+import hc4j.internal.ffi.NativeCleaner;
 import hc4j.nn.Activation;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.ref.Cleaner;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -31,6 +33,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Persistent distributed Tensor-Parallel MLP session supporting both standard 2-layer
@@ -59,6 +62,8 @@ public final class DistributedMlpSession implements AutoCloseable {
     private final MemorySegment b1Seg;         // [h] (optional)
     private final float[] b2Values;            // [dOut] (optional)
 
+    private final SessionCleanupState cleanupState;
+    private final Cleaner.Cleanable cleanable;
     private WorkloadPlan currentPlan;
     private List<GpuShard> gpuShards = List.of();
     private CpuShard cpuShard;
@@ -66,7 +71,30 @@ public final class DistributedMlpSession implements AutoCloseable {
     private int batchCapacity;
     private long weightUploadCount = 0L;
     private long forwardCount = 0L;
-    private boolean closed = false;
+
+    private static final class SessionCleanupState implements Runnable {
+        final Arena hostArena;
+        final AtomicBoolean closed = new AtomicBoolean(false);
+        volatile List<GpuShard> gpuShards = List.of();
+
+        SessionCleanupState(Arena hostArena) {
+            this.hostArena = hostArena;
+        }
+
+        @Override
+        public void run() {
+            if (closed.compareAndSet(false, true)) {
+                for (GpuShard gs : gpuShards) {
+                    gs.closeAll();
+                }
+                gpuShards = List.of();
+                try {
+                    hostArena.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
 
     private static final class GpuShard {
         final int rank;
@@ -80,11 +108,12 @@ public final class DistributedMlpSession implements AutoCloseable {
         CollectiveBuffer bufUp;
         CollectiveBuffer bufMulOut;
         CollectiveBuffer bufY;
+        final CollectiveBuffer bufYDecode;
 
         GpuShard(int rank, int units, CollectiveBuffer bufW1OrGate, CollectiveBuffer bufWUp,
                  CollectiveBuffer bufB1, CollectiveBuffer bufW2OrDown,
                  CollectiveBuffer bufX, CollectiveBuffer bufH, CollectiveBuffer bufUp,
-                 CollectiveBuffer bufMulOut, CollectiveBuffer bufY) {
+                 CollectiveBuffer bufMulOut, CollectiveBuffer bufY, CollectiveBuffer bufYDecode) {
             this.rank = rank;
             this.units = units;
             this.bufW1OrGate = bufW1OrGate;
@@ -96,6 +125,7 @@ public final class DistributedMlpSession implements AutoCloseable {
             this.bufUp = bufUp;
             this.bufMulOut = bufMulOut;
             this.bufY = bufY;
+            this.bufYDecode = bufYDecode;
         }
 
         void ensureBatchCapacity(Collective collective, int neededM, int dIn, int dOut, boolean swiglu) {
@@ -130,6 +160,7 @@ public final class DistributedMlpSession implements AutoCloseable {
             closeQuietly(bufUp);
             closeQuietly(bufMulOut);
             closeQuietly(bufY);
+            closeQuietly(bufYDecode);
             closeQuietly(bufW1OrGate);
             closeQuietly(bufWUp);
             closeQuietly(bufB1);
@@ -172,11 +203,12 @@ public final class DistributedMlpSession implements AutoCloseable {
         this.b1Seg = b1Seg;
         this.b2Values = b2Values;
         this.batchCapacity = Math.max(1, initialBatchCapacity);
+        this.cleanupState = new SessionCleanupState(hostArena);
+        this.cleanable = NativeCleaner.register(this, cleanupState);
         try {
             allocateAndUploadShards(plan);
         } catch (RuntimeException | Error e) {
-            releaseShards();
-            hostArena.close();
+            cleanable.clean();
             throw e;
         }
     }
@@ -432,6 +464,7 @@ public final class DistributedMlpSession implements AutoCloseable {
             for (GpuShard shard : gpuShards) {
                 gpuFutures.add(CompletableFuture.supplyAsync(() -> {
                     shard.bufX.write(xUploadSeg);
+                    CollectiveBuffer targetY = (m == 1) ? shard.bufYDecode : shard.bufY;
                     if (swiglu) {
                         collective.gemmBiasAct(shard.rank, shard.bufX, shard.bufW1OrGate, null,
                                 shard.bufH, m, shard.units, dIn, false, Activation.SILU);
@@ -439,14 +472,14 @@ public final class DistributedMlpSession implements AutoCloseable {
                                 shard.bufUp, m, shard.units, dIn, false, null);
                         collective.elemMul(shard.rank, shard.bufH, shard.bufUp, shard.bufMulOut, m * shard.units);
                         collective.gemmBiasAct(shard.rank, shard.bufMulOut, shard.bufW2OrDown, null,
-                                shard.bufY, m, dOut, shard.units, false, null);
+                                targetY, m, dOut, shard.units, false, null);
                     } else {
                         collective.gemmBiasAct(shard.rank, shard.bufX, shard.bufW1OrGate, shard.bufB1,
                                 shard.bufH, m, shard.units, dIn, shard.bufB1 != null, activation);
                         collective.gemmBiasAct(shard.rank, shard.bufH, shard.bufW2OrDown, null,
-                                shard.bufY, m, dOut, shard.units, false, null);
+                                targetY, m, dOut, shard.units, false, null);
                     }
-                    return shard.bufY;
+                    return targetY;
                 }, executor));
             }
 
@@ -586,11 +619,9 @@ public final class DistributedMlpSession implements AutoCloseable {
 
     @Override
     public void close() {
-        if (!closed) {
-            closed = true;
-            releaseShards();
-            hostArena.close();
-        }
+        cleanable.clean();
+        gpuShards = List.of();
+        cpuShard = null;
     }
 
     private float[] executeCpuShard(CpuShard cs, MemorySegment xSeg, int m) {
@@ -644,10 +675,6 @@ public final class DistributedMlpSession implements AutoCloseable {
                 MemorySegment b1Slice = (b1Seg != null) ? b1Seg.asSlice((long) hStart * 4L, (long) units * 4L) : null;
                 cpu = new CpuShard(units, w1Slice, wUpSlice, b1Slice, w2Slice);
             } else {
-                MemorySegment w1Col = extractColSlice(hostArena, w1OrGateSeg, dIn, h, hStart, units);
-                MemorySegment wUpCol = swiglu ? extractColSlice(hostArena, wUpSeg, dIn, h, hStart, units) : null;
-                MemorySegment w2Row = w2OrDownSeg.asSlice((long) hStart * dOut * 4L, (long) units * dOut * 4L);
-
                 CollectiveBuffer bufW1 = null;
                 CollectiveBuffer bufWUp = null;
                 CollectiveBuffer bufB1 = null;
@@ -657,7 +684,12 @@ public final class DistributedMlpSession implements AutoCloseable {
                 CollectiveBuffer bufUp = null;
                 CollectiveBuffer bufMulOut = null;
                 CollectiveBuffer bufY = null;
-                try {
+                CollectiveBuffer bufYDecode = null;
+                try (Arena uploadTmp = Arena.ofConfined()) {
+                    MemorySegment w1Col = extractColSlice(uploadTmp, w1OrGateSeg, dIn, h, hStart, units);
+                    MemorySegment wUpCol = swiglu ? extractColSlice(uploadTmp, wUpSeg, dIn, h, hStart, units) : null;
+                    MemorySegment w2Row = w2OrDownSeg.asSlice((long) hStart * dOut * 4L, (long) units * dOut * 4L);
+
                     bufW1 = collective.allocate(rank, (long) dIn * units);
                     bufW1.write(w1Col);
                     if (swiglu) {
@@ -678,13 +710,15 @@ public final class DistributedMlpSession implements AutoCloseable {
                         bufMulOut = collective.allocate(rank, (long) batchCapacity * units);
                     }
                     bufY = collective.allocate(rank, (long) batchCapacity * dOut);
-                    gpus.add(new GpuShard(rank, units, bufW1, bufWUp, bufB1, bufW2, bufX, bufH, bufUp, bufMulOut, bufY));
+                    bufYDecode = collective.allocate(rank, dOut);
+                    gpus.add(new GpuShard(rank, units, bufW1, bufWUp, bufB1, bufW2, bufX, bufH, bufUp, bufMulOut, bufY, bufYDecode));
                 } catch (RuntimeException | Error e) {
                     closeQuietly(bufX);
                     closeQuietly(bufH);
                     closeQuietly(bufUp);
                     closeQuietly(bufMulOut);
                     closeQuietly(bufY);
+                    closeQuietly(bufYDecode);
                     closeQuietly(bufW1);
                     closeQuietly(bufWUp);
                     closeQuietly(bufB1);
@@ -700,6 +734,7 @@ public final class DistributedMlpSession implements AutoCloseable {
         }
 
         this.gpuShards = List.copyOf(gpus);
+        this.cleanupState.gpuShards = this.gpuShards;
         this.cpuShard = cpu;
         this.prunedRanks = List.copyOf(pruned);
         this.weightUploadCount++;
@@ -710,11 +745,12 @@ public final class DistributedMlpSession implements AutoCloseable {
             gs.closeAll();
         }
         gpuShards = List.of();
+        cleanupState.gpuShards = List.of();
         cpuShard = null;
     }
 
     private void ensureOpen() {
-        if (closed) {
+        if (cleanupState.closed.get()) {
             throw new IllegalStateException("DistributedMlpSession has been closed");
         }
     }

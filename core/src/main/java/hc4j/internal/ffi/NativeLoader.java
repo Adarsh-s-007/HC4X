@@ -92,6 +92,9 @@ public final class NativeLoader {
     public static NativeLoadResult load(Platform platform, ClassLoader classLoader, Path cacheDir) {
         String explicitPath = System.getProperty(PROPERTY_NATIVE_PATH);
         if (explicitPath == null || explicitPath.isBlank()) {
+            explicitPath = System.getenv("HC4X_NATIVE_PATH");
+        }
+        if (explicitPath == null || explicitPath.isBlank()) {
             explicitPath = System.getenv(ENV_NATIVE_PATH);
         }
 
@@ -297,7 +300,7 @@ public final class NativeLoader {
                     + PROPERTY_DOWNLOAD + "=true to allow unpinned download)");
         } else {
             Path platformCache = cacheDir.resolve(version).resolve(classifier);
-            Path previouslyDownloaded = findExistingCachedBinary(platformCache, libName);
+            Path previouslyDownloaded = findExistingCachedBinary(platformCache, libName, pinnedChecksum);
             if (previouslyDownloaded != null) {
                 diagnostics.add("Stage 5 (auto-download): found previously downloaded verified binary at " + previouslyDownloaded);
                 return previouslyDownloaded;
@@ -334,10 +337,11 @@ public final class NativeLoader {
                 .append("  - Add the native dependency for your platform to your build:\n")
                 .append("      implementation 'io.github.ch-abhinav:hc4j:").append(version).append(":").append(classifier).append("'\n")
                 .append("    or use the all-in-one fat bundle:\n")
-                .append("      implementation 'io.github.ch-abhinav:hc4j-all:").append(version).append("'\n")
+                .append("      implementation 'io.github.ch-abhinav:hc4j:").append(version).append(":all'\n")
                 .append("  - Or specify an explicit path to the native library:\n")
                 .append("      -D").append(PROPERTY_NATIVE_PATH).append("=/path/to/").append(libName).append("\n")
-                .append("  - Or enable automatic on-demand download (default unless -D").append(PROPERTY_DOWNLOAD).append("=false is set).\n");
+                .append("  - Or rely on JAR-pinned release checksums (or opt in explicitly with -D")
+                .append(PROPERTY_DOWNLOAD).append("=true).\n");
 
         throw new UnsatisfiedLinkError(sb.toString());
     }
@@ -481,8 +485,21 @@ public final class NativeLoader {
         }
     }
 
-    private static Path findExistingCachedBinary(Path platformCacheDir, String libraryFileName) {
+    private static Path findExistingCachedBinary(
+            Path platformCacheDir, String libraryFileName, String pinnedChecksum) {
         if (!Files.isDirectory(platformCacheDir)) {
+            return null;
+        }
+        if (pinnedChecksum != null && !pinnedChecksum.isBlank()) {
+            Path candidate = platformCacheDir.resolve(pinnedChecksum).resolve(libraryFileName);
+            if (Files.isRegularFile(candidate)) {
+                try {
+                    String actualHash = sha256Hex(Files.readAllBytes(candidate));
+                    if (actualHash.equalsIgnoreCase(pinnedChecksum)) {
+                        return candidate;
+                    }
+                } catch (IOException ignored) {}
+            }
             return null;
         }
         try (Stream<Path> subdirs = Files.list(platformCacheDir)) {
