@@ -75,8 +75,6 @@ const COOP_USE_MATRIX_B: u32 = 1;
 const COOP_USE_ACCUMULATOR: u32 = 2;
 
 const SH_STRIDE_U32: u32 = 20; // 40 f16s = 80 bytes (zero 32-bank conflicts)
-const BN: u32 = 128;
-const LOCAL_SIZE: u32 = 256;
 
 // Core SPIR-V Opcodes (verified against Khronos spirv-0.4.0+sdk-1.4.341.0)
 const OP_EXTENSION: u16 = 10;
@@ -143,10 +141,53 @@ pub const OP_COOPERATIVE_MATRIX_LOAD_KHR: u16 = 4457;
 pub const OP_COOPERATIVE_MATRIX_STORE_KHR: u16 = 4458;
 pub const OP_COOPERATIVE_MATRIX_MUL_ADD_KHR: u16 = 4459;
 
+/// Precompiled `VK_KHR_cooperative_matrix` tile shape selected per matrix `(M, N)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CoopMatTile {
+    /// `BM=64, BN=64, BK=32` (`128` threads, `11.0 KiB` SMEM, `4` WGs/SM on T4).
+    Tile64x64,
+    /// `BM=64, BN=128, BK=32` (`256` threads, `16.0 KiB` SMEM, `3` WGs/SM on T4).
+    Tile64x128,
+    /// `BM=128, BN=128, BK=32` (`256` threads, `21.0 KiB` SMEM, `2` WGs/SM on T4).
+    Tile128x128,
+}
+
+impl CoopMatTile {
+    pub const fn bm(self) -> u32 {
+        match self {
+            Self::Tile64x64 | Self::Tile64x128 => 64,
+            Self::Tile128x128 => 128,
+        }
+    }
+
+    pub const fn bn(self) -> u32 {
+        match self {
+            Self::Tile64x64 => 64,
+            Self::Tile64x128 | Self::Tile128x128 => 128,
+        }
+    }
+}
+
+/// SM-aware tile selector avoiding 40-SM starvation on narrow LLM projections (`N = 1536..2560`)
+/// while retaining `128×128` peak Tensor Core utilization on large GEMMs and merged `gate_up`.
+pub fn select_coopmat_tile(m: u32, n: u32) -> CoopMatTile {
+    let wgs_128x128 = m.div_ceil(128) * n.div_ceil(128);
+    if m >= 96 && wgs_128x128 >= 80 {
+        return CoopMatTile::Tile128x128;
+    }
+    let wgs_64x128 = m.div_ceil(64) * n.div_ceil(128);
+    if wgs_64x128 >= 80 {
+        return CoopMatTile::Tile64x128;
+    }
+    CoopMatTile::Tile64x64
+}
+
 /// Compile-time tile & subgroup geometry for a `VK_KHR_cooperative_matrix` kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoopConfig {
     pub bm: u32,
+    pub bn: u32,
+    pub local_size: u32,
     pub subgroup_size: u32,
     pub num_warps: u32,
     pub wm_tiles: u32,
@@ -156,23 +197,30 @@ pub struct CoopConfig {
 }
 
 impl CoopConfig {
-    /// Constructs a validated `256`-thread config for `bm` in `{64, 128}` and
-    /// `subgroup_size` in `{32, 64}`.
-    pub const fn new(bm: u32, subgroup_size: u32) -> Self {
+    /// Constructs a validated config for `(bm, bn)` in `{(64, 64), (64, 128), (128, 128)}`
+    /// and `subgroup_size` in `{32, 64}`.
+    pub const fn new_tile(bm: u32, bn: u32, subgroup_size: u32) -> Self {
         let is_bm128 = bm >= 96;
-        let eff_bm = if is_bm128 { 128 } else { 64 };
+        let is_bn64 = bn < 96;
+        let eff_bn = if is_bn64 { 64 } else { 128 };
+        let eff_bm = if is_bn64 || !is_bm128 { 64 } else { 128 };
+        let local_size = if is_bn64 { 128 } else { 256 };
         let eff_sg = if subgroup_size == 64 { 64 } else { 32 };
-        let num_warps = LOCAL_SIZE / eff_sg;
-        let (wm_tiles, wn_tiles) = match (eff_bm, eff_sg) {
-            (128, 32) => (4, 2), // 8 warps -> 32x64/warp (2x4 = 8 accumulators/warp)
-            (64, 32) => (2, 4),  // 8 warps -> 32x32/warp (2x2 = 4 accumulators/warp)
-            (128, 64) => (2, 2), // 4 wave64 -> 64x64/warp (4x4 = 16 accumulators/warp)
-            _ => (2, 2),         // 4 wave64 -> 32x64/warp (2x4 = 8 accumulators/warp)
+        let num_warps = local_size / eff_sg;
+        let (wm_tiles, wn_tiles) = match (eff_bm, eff_bn, eff_sg) {
+            (64, 64, 32) => (2, 2),   // 4 warps -> 32x32/warp (2x2 = 4 accumulators/warp)
+            (64, 64, 64) => (1, 2),   // 2 wave64 -> 64x32/warp (4x2 = 8 accumulators/warp)
+            (128, 128, 32) => (4, 2), // 8 warps -> 32x64/warp (2x4 = 8 accumulators/warp)
+            (64, 128, 32) => (2, 4),  // 8 warps -> 32x32/warp (2x2 = 4 accumulators/warp)
+            (128, 128, 64) => (2, 2), // 4 wave64 -> 64x64/warp (4x4 = 16 accumulators/warp)
+            _ => (2, 2),              // 4 wave64 -> 32x64/warp (2x4 = 8 accumulators/warp)
         };
         let acc_m = eff_bm / (wm_tiles * 16);
-        let acc_n = BN / (wn_tiles * 16);
+        let acc_n = eff_bn / (wn_tiles * 16);
         Self {
             bm: eff_bm,
+            bn: eff_bn,
+            local_size,
             subgroup_size: eff_sg,
             num_warps,
             wm_tiles,
@@ -182,17 +230,33 @@ impl CoopConfig {
         }
     }
 
+    /// Constructs a validated `256`-thread config for `bm` in `{64, 128}`, `bn = 128`,
+    /// and `subgroup_size` in `{32, 64}`.
+    pub const fn new(bm: u32, subgroup_size: u32) -> Self {
+        Self::new_tile(bm, 128, subgroup_size)
+    }
+
     /// Total workgroup shared memory bytes (`sh_a + sh_b + sh_c[256]`).
     pub const fn smem_bytes(self) -> u32 {
-        (self.bm * SH_STRIDE_U32 + BN * SH_STRIDE_U32 + 256) * 4
+        (self.bm * SH_STRIDE_U32 + self.bn * SH_STRIDE_U32 + 256) * 4
     }
 
     const fn a_row_steps(self) -> &'static [u32] {
-        if self.bm == 128 { &[0, 64] } else { &[0] }
+        if self.local_size == 128 {
+            &[0, 32]
+        } else if self.bm == 128 {
+            &[0, 64]
+        } else {
+            &[0]
+        }
     }
 
-    const fn b_row_steps() -> &'static [u32] {
-        &[0, 64]
+    const fn b_row_steps(self) -> &'static [u32] {
+        if self.local_size == 128 {
+            &[0, 32]
+        } else {
+            &[0, 64]
+        }
     }
 }
 
@@ -495,7 +559,7 @@ fn init_coopmat_prelude(b: &mut SpvBuilder, cfg: CoopConfig, b_is_u32: bool) -> 
 
     let c16 = b.c_u32(ty_u32, 16);
     let c_sha_len = b.c_u32(ty_u32, cfg.bm * SH_STRIDE_U32);
-    let c_shb_len = b.c_u32(ty_u32, BN * SH_STRIDE_U32);
+    let c_shb_len = b.c_u32(ty_u32, cfg.bn * SH_STRIDE_U32);
     let c_shc_len = b.c_u32(ty_u32, 256);
 
     let c_scope_sg = b.c_u32(ty_u32, COOP_SCOPE_SUBGROUP);
@@ -647,7 +711,7 @@ fn init_coopmat_prelude(b: &mut SpvBuilder, cfg: CoopConfig, b_is_u32: bool) -> 
     SpvBuilder::emit(
         &mut b.entry_modes,
         OP_EXECUTION_MODE,
-        &[fn_main, EXEC_MODE_LOCAL_SIZE, LOCAL_SIZE, 1, 1],
+        &[fn_main, EXEC_MODE_LOCAL_SIZE, cfg.local_size, 1, 1],
     );
 
     SpvBuilder::emit(&mut b.func, OP_FUNCTION, &[ty_void, fn_main, 0, ty_fn]);
@@ -730,7 +794,7 @@ fn emit_coopmat_coords(b: &mut SpvBuilder, cc: &mut CoopCommon) {
     let c_wn_tile_elems = b.c_u32(cc.ty_u32, cfg.acc_n * 16);
     let c_20 = b.c_u32(cc.ty_u32, SH_STRIDE_U32);
     let c_bm = b.c_u32(cc.ty_u32, cfg.bm);
-    let c_bn = b.c_u32(cc.ty_u32, BN);
+    let c_bn = b.c_u32(cc.ty_u32, cfg.bn);
 
     for row_accs in &cc.fv_acc {
         for &fv in row_accs {
@@ -943,7 +1007,7 @@ fn emit_coopmat_epilogue(b: &mut SpvBuilder, cc: &CoopCommon) {
     let c15 = b.c_u32(cc.ty_u32, 15);
     let c16 = b.c_u32(cc.ty_u32, 16);
     let c_bm = b.c_u32(cc.ty_u32, cfg.bm);
-    let c_bn = b.c_u32(cc.ty_u32, BN);
+    let c_bn = b.c_u32(cc.ty_u32, cfg.bn);
     let c_layout_row = b.c_u32(cc.ty_u32, COOP_LAYOUT_ROW_MAJOR);
 
     // Direct global OpCooperativeMatrixStoreKHR when tile is in-bounds, unbiased, and N % 4 == 0.
@@ -982,12 +1046,15 @@ fn emit_coopmat_epilogue(b: &mut SpvBuilder, cc: &CoopCommon) {
     }
     b.br(lbl_ep_done);
 
-    // Compact 1.0 KiB `sh_c[256]` sequential-per-warp store + 256-thread cooperative scatter (1 elem/thread!).
+    // Compact 1.0 KiB `sh_c[256]` sequential-per-warp store + cooperative scatter
+    // (1 elem/thread for 256-thread tiles, 2 elems/thread for 128-thread `Tile64x64`).
     b.label(lbl_slow_ep);
     let shc_p0 = b.access1(cc.ptr_wg_f32, cc.var_shc, c0);
-    let er = b.op2(OP_SHIFT_RIGHT_LOGICAL, cc.ty_u32, cc.tid, c4);
-    let ec = b.op2(OP_BITWISE_AND, cc.ty_u32, cc.tid, c15);
-    let shc_p = b.access1(cc.ptr_wg_f32, cc.var_shc, cc.tid);
+    let scatter_passes: &[u32] = if cfg.local_size == 128 {
+        &[0, 128]
+    } else {
+        &[0]
+    };
 
     for r in 0..cfg.acc_m as usize {
         for c in 0..cfg.acc_n as usize {
@@ -1020,41 +1087,53 @@ fn emit_coopmat_epilogue(b: &mut SpvBuilder, cc: &CoopCommon) {
                 let gm_tile = b.op2(OP_IADD, cc.ty_u32, cc.m_base, c_wm);
                 let gn_tile = b.op2(OP_IADD, cc.ty_u32, cc.n_base, c_wn);
 
-                let gm = b.op2(OP_IADD, cc.ty_u32, gm_tile, er);
-                let gn = b.op2(OP_IADD, cc.ty_u32, gn_tile, ec);
-                let m_ok = b.op2(OP_ULESS_THAN, cc.ty_bool, gm, cc.pc_m);
-                let n_ok = b.op2(OP_ULESS_THAN, cc.ty_bool, gn, cc.pc_n);
-                let out_ok = b.op2(OP_LOGICAL_AND, cc.ty_bool, m_ok, n_ok);
+                for &base_off in scatter_passes {
+                    let e_idx = if base_off == 0 {
+                        cc.tid
+                    } else {
+                        let c_off = b.c_u32(cc.ty_u32, base_off);
+                        b.op2(OP_IADD, cc.ty_u32, cc.tid, c_off)
+                    };
+                    let er = b.op2(OP_SHIFT_RIGHT_LOGICAL, cc.ty_u32, e_idx, c4);
+                    let ec = b.op2(OP_BITWISE_AND, cc.ty_u32, e_idx, c15);
+                    let shc_p = b.access1(cc.ptr_wg_f32, cc.var_shc, e_idx);
 
-                let lbl_out_then = b.id();
-                let lbl_out_merge = b.id();
-                SpvBuilder::emit(&mut b.func, OP_SELECTION_MERGE, &[lbl_out_merge, 0]);
-                b.br_cond(out_ok, lbl_out_then, lbl_out_merge);
+                    let gm = b.op2(OP_IADD, cc.ty_u32, gm_tile, er);
+                    let gn = b.op2(OP_IADD, cc.ty_u32, gn_tile, ec);
+                    let m_ok = b.op2(OP_ULESS_THAN, cc.ty_bool, gm, cc.pc_m);
+                    let n_ok = b.op2(OP_ULESS_THAN, cc.ty_bool, gn, cc.pc_n);
+                    let out_ok = b.op2(OP_LOGICAL_AND, cc.ty_bool, m_ok, n_ok);
 
-                b.label(lbl_out_then);
-                let val = b.load(cc.ty_f32, shc_p);
-                let gm_n = b.op2(OP_IMUL, cc.ty_u32, gm, cc.pc_n);
-                let out_off = b.op2(OP_IADD, cc.ty_u32, gm_n, gn);
-                let out_p = b.access2(cc.ptr_sb_f32, cc.var_out, c0, out_off);
+                    let lbl_out_then = b.id();
+                    let lbl_out_merge = b.id();
+                    SpvBuilder::emit(&mut b.func, OP_SELECTION_MERGE, &[lbl_out_merge, 0]);
+                    b.br_cond(out_ok, lbl_out_then, lbl_out_merge);
 
-                let lbl_bs_then = b.id();
-                let lbl_bs_else = b.id();
-                let lbl_bs_merge = b.id();
-                SpvBuilder::emit(&mut b.func, OP_SELECTION_MERGE, &[lbl_bs_merge, 0]);
-                b.br_cond(cc.has_bias_b, lbl_bs_then, lbl_bs_else);
-                b.label(lbl_bs_then);
-                let bias_p = b.access2(cc.ptr_sb_f32, cc.var_bias, c0, gn);
-                let bias_v = b.load(cc.ty_f32, bias_p);
-                let sum_v = b.op2(OP_FADD, cc.ty_f32, val, bias_v);
-                b.store(out_p, sum_v);
-                b.br(lbl_bs_merge);
-                b.label(lbl_bs_else);
-                b.store(out_p, val);
-                b.br(lbl_bs_merge);
-                b.label(lbl_bs_merge);
-                b.br(lbl_out_merge);
+                    b.label(lbl_out_then);
+                    let val = b.load(cc.ty_f32, shc_p);
+                    let gm_n = b.op2(OP_IMUL, cc.ty_u32, gm, cc.pc_n);
+                    let out_off = b.op2(OP_IADD, cc.ty_u32, gm_n, gn);
+                    let out_p = b.access2(cc.ptr_sb_f32, cc.var_out, c0, out_off);
 
-                b.label(lbl_out_merge);
+                    let lbl_bs_then = b.id();
+                    let lbl_bs_else = b.id();
+                    let lbl_bs_merge = b.id();
+                    SpvBuilder::emit(&mut b.func, OP_SELECTION_MERGE, &[lbl_bs_merge, 0]);
+                    b.br_cond(cc.has_bias_b, lbl_bs_then, lbl_bs_else);
+                    b.label(lbl_bs_then);
+                    let bias_p = b.access2(cc.ptr_sb_f32, cc.var_bias, c0, gn);
+                    let bias_v = b.load(cc.ty_f32, bias_p);
+                    let sum_v = b.op2(OP_FADD, cc.ty_f32, val, bias_v);
+                    b.store(out_p, sum_v);
+                    b.br(lbl_bs_merge);
+                    b.label(lbl_bs_else);
+                    b.store(out_p, val);
+                    b.br(lbl_bs_merge);
+                    b.label(lbl_bs_merge);
+                    b.br(lbl_out_merge);
+
+                    b.label(lbl_out_merge);
+                }
                 b.wg_barrier(cc.ty_u32);
             }
         }
@@ -1067,11 +1146,12 @@ fn emit_coopmat_epilogue(b: &mut SpvBuilder, cc: &CoopCommon) {
 }
 
 /// Builds the high-occupancy single-stage register-prefetched SPIR-V 1.6 compute binary for
-/// `coopmat_gemm_f16` (`BM={64, 128}, BN=128, BK=32`, `256` threads, `16.0` / `21.0 KiB` SMEM).
-pub fn build_coopmat_gemm_f16_spv_cfg(bm: u32, subgroup_size: u32) -> Vec<u32> {
-    let cfg = CoopConfig::new(bm, subgroup_size);
+/// `coopmat_gemm_f16` across `(BM, BN)` in `{(64, 64), (64, 128), (128, 128)}` (`BK=32`,
+/// `11.0` / `16.0` / `21.0 KiB` SMEM) and `subgroup_size` in `{32, 64}`.
+pub fn build_coopmat_gemm_f16_spv_tile(bm: u32, bn: u32, subgroup_size: u32) -> Vec<u32> {
+    let cfg = CoopConfig::new_tile(bm, bn, subgroup_size);
     let a_steps = cfg.a_row_steps();
-    let b_steps = CoopConfig::b_row_steps();
+    let b_steps = cfg.b_row_steps();
 
     let mut b = SpvBuilder::new();
     let mut cc = init_coopmat_prelude(&mut b, cfg, false);
@@ -1184,9 +1264,14 @@ pub fn build_coopmat_gemm_f16_spv_cfg(bm: u32, subgroup_size: u32) -> Vec<u32> {
     b.finish()
 }
 
-/// Default `BM=128, subgroup_size=32` builder preserved for call-site convenience.
+/// Builds the `BN=128` variant for `bm` in `{64, 128}` and `subgroup_size` in `{32, 64}`.
+pub fn build_coopmat_gemm_f16_spv_cfg(bm: u32, subgroup_size: u32) -> Vec<u32> {
+    build_coopmat_gemm_f16_spv_tile(bm, 128, subgroup_size)
+}
+
+/// Default `BM=128, BN=128, subgroup_size=32` builder preserved for call-site convenience.
 pub fn build_coopmat_gemm_f16_spv() -> Vec<u32> {
-    build_coopmat_gemm_f16_spv_cfg(128, 32)
+    build_coopmat_gemm_f16_spv_tile(128, 128, 32)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1269,11 +1354,11 @@ fn decode_q4k_hi_sc_mn(
     (sc, mn)
 }
 
-/// Builds the high-occupancy fused SPIR-V 1.6 compute binary for `coopmat_gemm_q4k`:
-/// `256` threads (`2` threads/output row, each unpacking `16` weights = `8` `OpPackHalf2x16`
-/// instructions), overlapping next `A_f16` global loads with Tensor Core MMAs (`16.0`/`21.0 KiB`).
-pub fn build_coopmat_gemm_q4k_spv_cfg(bm: u32, subgroup_size: u32) -> Vec<u32> {
-    let cfg = CoopConfig::new(bm, subgroup_size);
+/// Builds the high-occupancy fused SPIR-V 1.6 compute binary for `coopmat_gemm_q4k`
+/// across `(BM, BN)` in `{(64, 64), (64, 128), (128, 128)}` (`2` threads/output row, each
+/// unpacking `16` weights = `8` `OpPackHalf2x16` ops, `11.0`/`16.0`/`21.0 KiB` SMEM).
+pub fn build_coopmat_gemm_q4k_spv_tile(bm: u32, bn: u32, subgroup_size: u32) -> Vec<u32> {
+    let cfg = CoopConfig::new_tile(bm, bn, subgroup_size);
     let a_steps = cfg.a_row_steps();
 
     let mut b = SpvBuilder::new();
@@ -1452,9 +1537,14 @@ pub fn build_coopmat_gemm_q4k_spv_cfg(bm: u32, subgroup_size: u32) -> Vec<u32> {
     b.finish()
 }
 
-/// Default `BM=128, subgroup_size=32` builder preserved for call-site convenience.
+/// Builds the `BN=128` variant for `bm` in `{64, 128}` and `subgroup_size` in `{32, 64}`.
+pub fn build_coopmat_gemm_q4k_spv_cfg(bm: u32, subgroup_size: u32) -> Vec<u32> {
+    build_coopmat_gemm_q4k_spv_tile(bm, 128, subgroup_size)
+}
+
+/// Default `BM=128, BN=128, subgroup_size=32` builder preserved for call-site convenience.
 pub fn build_coopmat_gemm_q4k_spv() -> Vec<u32> {
-    build_coopmat_gemm_q4k_spv_cfg(128, 32)
+    build_coopmat_gemm_q4k_spv_tile(128, 128, 32)
 }
 
 /// Reads a `u32` from an even byte offset (`byte_off % 4 == 0` or `byte_off % 4 == 2`)
@@ -1577,11 +1667,10 @@ fn emit_q6k_unpack_4w(
 }
 
 /// Builds the fused SPIR-V 1.6 compute binary for `coopmat_gemm_q6k`
-/// (`A_f16[M, K] @ B_Q6K[N, K]^T (+ Bias) -> C_f32[M, N]`):
-/// `256` threads (`2` threads/output row, `half16 = tid & 1`), reading `210`-byte even-aligned
-/// `Q6_K` super-blocks directly without `dequant_to_f16` (`16.0` / `21.0 KiB` total SMEM).
-pub fn build_coopmat_gemm_q6k_spv_cfg(bm: u32, subgroup_size: u32) -> Vec<u32> {
-    let cfg = CoopConfig::new(bm, subgroup_size);
+/// (`A_f16[M, K] @ B_Q6K[N, K]^T (+ Bias) -> C_f32[M, N]`) across `(BM, BN)` in
+/// `{(64, 64), (64, 128), (128, 128)}` (`2` threads/output row, `11.0`/`16.0`/`21.0 KiB` SMEM).
+pub fn build_coopmat_gemm_q6k_spv_tile(bm: u32, bn: u32, subgroup_size: u32) -> Vec<u32> {
+    let cfg = CoopConfig::new_tile(bm, bn, subgroup_size);
     let a_steps = cfg.a_row_steps();
 
     let mut b = SpvBuilder::new();
@@ -1779,9 +1868,14 @@ pub fn build_coopmat_gemm_q6k_spv_cfg(bm: u32, subgroup_size: u32) -> Vec<u32> {
     b.finish()
 }
 
-/// Default `BM=128, subgroup_size=32` builder preserved for call-site convenience.
+/// Builds the `BN=128` variant for `bm` in `{64, 128}` and `subgroup_size` in `{32, 64}`.
+pub fn build_coopmat_gemm_q6k_spv_cfg(bm: u32, subgroup_size: u32) -> Vec<u32> {
+    build_coopmat_gemm_q6k_spv_tile(bm, 128, subgroup_size)
+}
+
+/// Default `BM=128, BN=128, subgroup_size=32` builder preserved for call-site convenience.
 pub fn build_coopmat_gemm_q6k_spv() -> Vec<u32> {
-    build_coopmat_gemm_q6k_spv_cfg(128, 32)
+    build_coopmat_gemm_q6k_spv_tile(128, 128, 32)
 }
 
 #[cfg(test)]
@@ -1845,17 +1939,33 @@ mod tests {
 
     #[test]
     fn coopmat_smem_budgets_stay_under_22kib() {
-        assert_eq!(CoopConfig::new(64, 32).smem_bytes(), 16 * 1024);
-        assert_eq!(CoopConfig::new(128, 32).smem_bytes(), 21 * 1024);
-        assert_eq!(CoopConfig::new(64, 64).smem_bytes(), 16 * 1024);
-        assert_eq!(CoopConfig::new(128, 64).smem_bytes(), 21 * 1024);
+        for sg in [32u32, 64u32] {
+            assert_eq!(CoopConfig::new_tile(64, 64, sg).smem_bytes(), 11 * 1024);
+            assert_eq!(CoopConfig::new_tile(64, 128, sg).smem_bytes(), 16 * 1024);
+            assert_eq!(CoopConfig::new_tile(128, 128, sg).smem_bytes(), 21 * 1024);
+        }
+        assert_eq!(CoopConfig::new_tile(64, 64, 32).local_size, 128);
+        assert_eq!(CoopConfig::new_tile(64, 64, 64).local_size, 128);
+        assert_eq!(CoopConfig::new_tile(64, 64, 32).num_warps, 4);
+        assert_eq!(CoopConfig::new_tile(64, 64, 64).num_warps, 2);
+    }
+
+    #[test]
+    fn select_coopmat_tile_avoids_sm_starvation() {
+        assert_eq!(select_coopmat_tile(2048, 2048), CoopMatTile::Tile128x128);
+        assert_eq!(select_coopmat_tile(113, 19_456), CoopMatTile::Tile128x128);
+        assert_eq!(select_coopmat_tile(113, 9_728), CoopMatTile::Tile64x128);
+        assert_eq!(select_coopmat_tile(113, 8_960), CoopMatTile::Tile64x128);
+        assert_eq!(select_coopmat_tile(113, 2_560), CoopMatTile::Tile64x64);
+        assert_eq!(select_coopmat_tile(113, 1_536), CoopMatTile::Tile64x64);
+        assert_eq!(select_coopmat_tile(64, 1_536), CoopMatTile::Tile64x64);
     }
 
     #[test]
     fn coopmat_gemm_f16_spirv_stream_is_structurally_valid() {
-        for bm in [64u32, 128u32] {
+        for (bm, bn) in [(64u32, 64u32), (64, 128), (128, 128)] {
             for sg in [32u32, 64u32] {
-                let spv = build_coopmat_gemm_f16_spv_cfg(bm, sg);
+                let spv = build_coopmat_gemm_f16_spv_tile(bm, bn, sg);
                 assert_valid_coopmat_stream(&spv, false);
             }
         }
@@ -1863,9 +1973,9 @@ mod tests {
 
     #[test]
     fn coopmat_gemm_q4k_spirv_stream_is_structurally_valid() {
-        for bm in [64u32, 128u32] {
+        for (bm, bn) in [(64u32, 64u32), (64, 128), (128, 128)] {
             for sg in [32u32, 64u32] {
-                let spv = build_coopmat_gemm_q4k_spv_cfg(bm, sg);
+                let spv = build_coopmat_gemm_q4k_spv_tile(bm, bn, sg);
                 assert_valid_coopmat_stream(&spv, true);
             }
         }
@@ -1873,9 +1983,9 @@ mod tests {
 
     #[test]
     fn coopmat_gemm_q6k_spirv_stream_is_structurally_valid() {
-        for bm in [64u32, 128u32] {
+        for (bm, bn) in [(64u32, 64u32), (64, 128), (128, 128)] {
             for sg in [32u32, 64u32] {
-                let spv = build_coopmat_gemm_q6k_spv_cfg(bm, sg);
+                let spv = build_coopmat_gemm_q6k_spv_tile(bm, bn, sg);
                 assert_valid_coopmat_stream(&spv, true);
             }
         }

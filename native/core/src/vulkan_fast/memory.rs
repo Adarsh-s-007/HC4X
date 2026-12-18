@@ -195,6 +195,25 @@ impl FastBuf {
         Ok(())
     }
 
+    /// Writes `[token_id, pos_offset, pos_offset + 1, 0]` into a `16`-byte persistently mapped
+    /// `HOST_COHERENT` decode-state buffer via volatile 32-bit writes (zero staging submit).
+    #[inline]
+    pub fn write_decode_state(&self, token_id: u32, pos_offset: u32) -> Hc4jResult<()> {
+        let Some(ptr) = self.mapped else {
+            return Err(Hc4jError::InvalidParam("write_decode_state on unmapped buffer"));
+        };
+        if self.size < 16 {
+            return Err(Hc4jError::InvalidParam("decode_state buffer must be >= 16 bytes"));
+        }
+        let words = [token_id, pos_offset, pos_offset.saturating_add(1), 0u32];
+        // SAFETY: `ptr` points to a mapped `HOST_COHERENT` allocation of at least 16 bytes.
+        let p = ptr.as_ptr().cast::<u32>();
+        for (i, &w) in words.iter().enumerate() {
+            unsafe { std::ptr::write_volatile(p.add(i), w) };
+        }
+        Ok(())
+    }
+
     /// Reads `out.len()` bytes from a persistently mapped host buffer starting at `offset = 0`.
     pub fn read_host_bytes(&self, out: &mut [u8]) -> Hc4jResult<()> {
         let Some(ptr) = self.mapped else {

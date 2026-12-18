@@ -404,6 +404,7 @@ impl VulkanFastPipelines {
 /// Active single-`VkCommandBuffer` batch state tracking barriers, CPU encode time,
 /// and optional timestamp queries.
 pub(crate) struct BatchState {
+    pub cmd_buf: vk::CommandBuffer,
     pub profile: bool,
     pub has_prior_compute: bool,
     pub last_pipeline: vk::Pipeline,
@@ -417,9 +418,14 @@ pub(crate) struct BatchState {
 }
 
 impl BatchState {
-    pub fn new(profile: bool, mut stage_ranges: Vec<(ProfileStage, u32, u32)>) -> Self {
+    pub fn new(
+        cmd_buf: vk::CommandBuffer,
+        profile: bool,
+        mut stage_ranges: Vec<(ProfileStage, u32, u32)>,
+    ) -> Self {
         stage_ranges.clear();
         Self {
+            cmd_buf,
             profile,
             has_prior_compute: false,
             last_pipeline: vk::Pipeline::null(),

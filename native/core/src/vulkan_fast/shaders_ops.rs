@@ -1501,6 +1501,65 @@ pub fn wgsl_attention_online_softmax(
     wgsl_attention_online_softmax_hd(is_f16_kv, sg_mode, is_decode, 256)
 }
 
+/// Injects a `16`-byte persistently mapped `DECODE_STATE: array<u32>` storage binding
+/// (`[token_id, pos_offset, total_len, _pad]`) into an existing WGSL kernel template with
+/// zero duplicated shader math.
+fn inject_dynamic_state(src: &str, binding_idx: u32, needle: &str, replacement: &str) -> String {
+    debug_assert!(
+        src.contains(needle),
+        "dynamic_pos template missing expected token `{needle}`"
+    );
+    let binding_decl = format!(
+        "@group(0) @binding({binding_idx}) var<storage, read> DECODE_STATE: array<u32>;\n\n@compute"
+    );
+    let replaced = src.replace(needle, replacement);
+    debug_assert!(
+        replaced.contains("@compute"),
+        "dynamic_pos template missing @compute entry"
+    );
+    replaced.replacen("@compute", &binding_decl, 1)
+}
+
+/// Dynamic-position RoPE reading `pos_offset = DECODE_STATE[1u]`.
+/// Bindings (arity `2`): `0: X (f32 read_write)`, `1: DECODE_STATE (u32 read)`.
+pub fn wgsl_rope_dyn() -> String {
+    inject_dynamic_state(wgsl_rope(), 1, "pc.pos_offset", "DECODE_STATE[1u]")
+}
+
+/// Dynamic-position `kv_append` reading `pos_start = DECODE_STATE[1u]`.
+/// Bindings (arity `5`): `0..3` identical to `kv_append`, `4: DECODE_STATE (u32 read)`.
+pub fn wgsl_kv_append_dyn(is_f16: bool) -> String {
+    inject_dynamic_state(wgsl_kv_append(is_f16), 4, "pc.pos_start", "DECODE_STATE[1u]")
+}
+
+/// Dynamic-position fused `rope_kv_append` reading `pos_offset = DECODE_STATE[1u]`.
+/// Bindings (arity `5`): `0..3` identical to `rope_kv_append`, `4: DECODE_STATE (u32 read)`.
+pub fn wgsl_rope_kv_append_dyn(is_f16: bool) -> String {
+    inject_dynamic_state(
+        wgsl_rope_kv_append(is_f16),
+        4,
+        "pc.pos_offset",
+        "DECODE_STATE[1u]",
+    )
+}
+
+/// Dynamic-position online-softmax GQA Decode Attention reading `total_len = DECODE_STATE[2u]`.
+/// Bindings (arity `5`): `0..3` identical to `attn`, `4: DECODE_STATE (u32 read)`.
+pub fn wgsl_attention_online_softmax_dyn(
+    is_f16_kv: bool,
+    sg_mode: AttnSubgroupMode,
+    is_decode: bool,
+    max_hd: u32,
+) -> String {
+    let base = wgsl_attention_online_softmax_hd(is_f16_kv, sg_mode, is_decode, max_hd);
+    inject_dynamic_state(
+        &base,
+        4,
+        "pc.kv_start_pos + q_row + 1u",
+        "DECODE_STATE[2u] + q_row",
+    )
+}
+
 /// Fused SwiGLU / GeGLU on a merged `[M, 2 * I]` Gate+Up buffer -> `Out[M, I]`.
 /// Bindings: `0: GateUp (f32)`, `1: Out (f32)`.
 /// Dispatch: `(ceil(M * I / 256), 1, 1)`, `@workgroup_size(256, 1, 1)`.
@@ -1829,6 +1888,16 @@ mod tests {
             compile_wgsl_to_spv(name, src, "main", flags)
                 .unwrap_or_else(|e| panic!("failed {name}: {e}"));
         }
+        for (name, src) in [
+            ("rope_dyn", wgsl_rope_dyn()),
+            ("kv_append_f16_dyn", wgsl_kv_append_dyn(true)),
+            ("kv_append_f32_dyn", wgsl_kv_append_dyn(false)),
+            ("rope_kv_append_f16_dyn", wgsl_rope_kv_append_dyn(true)),
+            ("rope_kv_append_f32_dyn", wgsl_rope_kv_append_dyn(false)),
+        ] {
+            compile_wgsl_to_spv(name, &src, "main", flags)
+                .unwrap_or_else(|e| panic!("failed {name}: {e}"));
+        }
         for sub in [false, true] {
             for vec4 in [false, true] {
                 let n1 = wgsl_rms_norm_opt(sub, vec4);
@@ -1866,6 +1935,17 @@ mod tests {
                             f,
                         )
                         .expect("attn spv");
+                        if is_dec {
+                            let attn_dyn =
+                                wgsl_attention_online_softmax_dyn(is_f16, mode, true, max_hd);
+                            compile_wgsl_to_spv(
+                                &format!("attn_dyn_f16{is_f16}_{mode:?}_hd{max_hd}"),
+                                &attn_dyn,
+                                "main",
+                                f,
+                            )
+                            .expect("attn dyn spv");
+                        }
                     }
                 }
             }

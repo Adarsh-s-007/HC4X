@@ -369,6 +369,18 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
         .map_err(|e| format!("alloc gemm A failed: {e:?}"))?;
     let b_gemm = Tensor::from_f32(&b_gemm_data, &[gemm_dim, gemm_dim])
         .map_err(|e| format!("alloc gemm B failed: {e:?}"))?;
+    // P8 idle-clock warmup before wgpu FP32 GEMM (>= 30 ms / >= 10 ms under --quick, max 16 passes).
+    let wgpu_warm_ms = if args.quick { 10.0 } else { 30.0 };
+    let warm_t0 = Instant::now();
+    for pass in 0..16 {
+        let _ = Linalg::matmul(&a_gemm, &b_gemm).map_err(|e| format!("FP32 GEMM warmup failed: {e:?}"))?;
+        engine
+            .synchronize()
+            .map_err(|e| format!("GPU sync failed during FP32 warmup: {e:?}"))?;
+        if pass >= 2 && warm_t0.elapsed().as_secs_f64() * 1000.0 >= wgpu_warm_ms {
+            break;
+        }
+    }
     let fp32_gemm_ms = bench_op(&engine, gemm_iters, || {
         let _ = Linalg::matmul(&a_gemm, &b_gemm).map_err(|e| format!("FP32 GEMM failed: {e:?}"))?;
         Ok(())
@@ -384,6 +396,17 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
         .map_err(|e| format!("alloc gemv X failed: {e:?}"))?;
     let w_f16 = Tensor::from_slice_f16_bits(&fill_nonzero_f16_bits(gemv_dim * gemv_dim, 0), &[gemv_dim, gemv_dim])
         .map_err(|e| format!("alloc gemv F16 failed: {e:?}"))?;
+    let warm_f16_t0 = Instant::now();
+    for pass in 0..16 {
+        let _ = Linalg::matmul_transposed_b(&x_vec, &w_f16)
+            .map_err(|e| format!("F16 GEMV warmup failed: {e:?}"))?;
+        engine
+            .synchronize()
+            .map_err(|e| format!("GPU sync failed during F16 warmup: {e:?}"))?;
+        if pass >= 2 && warm_f16_t0.elapsed().as_secs_f64() * 1000.0 >= wgpu_warm_ms {
+            break;
+        }
+    }
     let f16_gemv_ms = bench_batched_gemv(&engine, gemv_iters, GEMV_BATCH, || {
         Linalg::matmul_transposed_b(&x_vec, &w_f16).map_err(|e| format!("F16 GEMV failed: {e:?}"))
     })?;
@@ -425,7 +448,7 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     drop(w_q6k);
     drop(x_vec);
 
-    let vulkan_fast_gemv = bench_vulkan_fast_gemv_suite(gemv_dim, gemv_iters, GEMV_BATCH);
+    let vulkan_fast_gemv = bench_vulkan_fast_gemv_suite(gemv_dim, gemv_iters, GEMV_BATCH, args.quick);
     let coopmat_dim_req = if args.quick { 1024 } else { 2048 };
     let coopmat_res = bench_vulkan_fast_coopmat_gemm(coopmat_dim_req, gemm_iters);
     let (coopmat_dim, coopmat_ms, coopmat_tflops) = match coopmat_res {
@@ -618,10 +641,15 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     })
 }
 
-fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<VulkanFastGemvEntry> {
+fn bench_vulkan_fast_gemv_suite(
+    dim: usize,
+    iters: usize,
+    batch: usize,
+    quick: bool,
+) -> Vec<VulkanFastGemvEntry> {
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = (dim, iters, batch);
+        let _ = (dim, iters, batch, quick);
         Vec::new()
     }
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -661,18 +689,31 @@ fn bench_vulkan_fast_gemv_suite(dim: usize, iters: usize, batch: usize) -> Vec<V
             && let Ok(set_w) = dev.alloc_linear_descriptor_set(&buf_a, &buf_w, None, &buf_out, false)
         {
             let _ = dev.upload_u32(&buf_w, &fill_nonzero_f16_u32(f16_bytes / 4, 0));
-            if dev.begin_batch(false).is_ok() {
-                let _ = dev.dispatch(
-                    pipe_names::GEMV_F16,
-                    set_w,
-                    &push_words(&[dim as u32, dim as u32, 0]),
-                    (dim as u32).div_ceil(4),
-                    1,
-                    1,
-                    ProfileStage::Mlp,
-                    false,
-                );
-                let _ = dev.submit_batch_sync();
+            // P8 idle-clock warmup burst (>= 60 ms wall time, >= 15 ms under --quick, max 32 batches)
+            // so discrete GPUs ramp to P0 boost before timing F16 / Q8_0 / Q4_K / Q6_K / Q4_0.
+            let target_warm_ms = if quick { 15.0 } else { 60.0 };
+            let warm_pc = push_words(&[dim as u32, dim as u32, 0]);
+            let warm_gx = (dim as u32).div_ceil(4);
+            let warm_t0 = Instant::now();
+            for _ in 0..32 {
+                if dev.begin_batch(false).is_ok() {
+                    for b_i in 0..batch {
+                        let _ = dev.dispatch(
+                            pipe_names::GEMV_F16,
+                            set_w,
+                            &warm_pc,
+                            warm_gx,
+                            1,
+                            1,
+                            ProfileStage::Mlp,
+                            b_i > 0,
+                        );
+                    }
+                    let _ = dev.submit_batch_sync();
+                }
+                if warm_t0.elapsed().as_secs_f64() * 1000.0 >= target_warm_ms {
+                    break;
+                }
             }
             let mut times = Vec::with_capacity(iters);
             for _ in 0..iters {
