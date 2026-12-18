@@ -1,12 +1,14 @@
 //! C-ABI entry points for elementwise math, trig, exponential/log,
-//! unary math, comparisons, ternary selection, strided copy, and type casts (43 symbols).
+//! unary math, comparisons, ternary selection, packed/strided copies, and type casts (46 symbols).
 
 use hc4rs::engine::error::{Hc4jError, Hc4jResult, ffi_guard};
-use hc4rs::kernels::elementwise::{BinaryStrided, TernaryStrided, UnaryStrided, run_copy_strided};
+use hc4rs::kernels::elementwise::{
+    BinaryStrided, TernaryStrided, UnaryStrided, run_copy_packed, run_copy_strided,
+};
 use hc4rs::kernels::math::{
-    BinaryOp, ExpOp, F32UnaryOp, TrigOp, run_binary, run_cast, run_cast_f16_to_f32, run_cast_f32_to_f16,
-    run_compare, run_exp_op, run_f32_unary, run_i32_unary, run_maximum, run_minimum, run_pow_f32, run_trig_op,
-    run_where,
+    BinaryOp, ExpOp, F32UnaryOp, TrigOp, run_binary, run_cast, run_cast_bf16_to_f32, run_cast_f16_to_f32,
+    run_cast_f32_to_bf16, run_cast_f32_to_f16, run_compare, run_exp_op, run_f32_unary, run_i32_unary,
+    run_maximum, run_minimum, run_pow_f32, run_trig_op, run_where,
 };
 
 unsafe fn raw_slice<'a>(ptr: *const u32, rank: u32) -> Hc4jResult<&'a [u32]> {
@@ -418,6 +420,16 @@ pub extern "C" fn dispatch_cast_f16_to_f32(id_src: u64, id_out: u64, length: u64
     ffi_guard("dispatch_cast_f16_to_f32", || run_cast_f16_to_f32(id_src, id_out, length))
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn dispatch_cast_f32_to_bf16(id_src: u64, id_out: u64, length: u64) -> i32 {
+    ffi_guard("dispatch_cast_f32_to_bf16", || run_cast_f32_to_bf16(id_src, id_out, length))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dispatch_cast_bf16_to_f32(id_src: u64, id_out: u64, length: u64) -> i32 {
+    ffi_guard("dispatch_cast_bf16_to_f32", || run_cast_bf16_to_f32(id_src, id_out, length))
+}
+
 /// # Safety
 /// If `rank > 0`, `shape` and `src_strides` must point to `rank` readable `u32` values.
 #[unsafe(no_mangle)]
@@ -435,4 +447,9 @@ pub unsafe extern "C" fn dispatch_copy_strided(
         let stride_slice = unsafe { raw_slice(src_strides, rank)? };
         run_copy_strided(src, out, src_offset, shape_slice, stride_slice, len)
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dispatch_copy_packed(id_src: u64, id_out: u64, length: u64) -> i32 {
+    ffi_guard("dispatch_copy_packed", || run_copy_packed(id_src, id_out, length))
 }

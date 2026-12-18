@@ -53,8 +53,13 @@ public final class TransformerOps {
         access.ensureOpen(tokenIds);
         access.ensureOpen(res);
 
+        if (table.getDType() == DType.bf16) {
+            try (Tensor tableF32 = table.cast(DType.f32)) {
+                return embedding(tableF32, tokenIds, res);
+            }
+        }
         if (table.getDType() != DType.f32 && table.getDType() != DType.f16) {
-            throw new IllegalArgumentException("Embedding table must be f32 or f16, got " + table.getDType());
+            throw new IllegalArgumentException("Embedding table must be f32, f16, or bf16, got " + table.getDType());
         }
         if (tokenIds.getDType() != DType.i32) {
             throw new IllegalArgumentException("tokenIds must be i32, got " + tokenIds.getDType());

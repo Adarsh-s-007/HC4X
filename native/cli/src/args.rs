@@ -148,8 +148,9 @@ fn parse_info(rest: &[&str]) -> Result<CliAction, String> {
 fn parse_dtype(s: &str) -> Result<DType, String> {
     match s.to_ascii_lowercase().as_str() {
         "f16" | "fp16" | "half" => Ok(DType::F16),
+        "bf16" | "bfloat16" => Ok(DType::BF16),
         "f32" | "fp32" | "float" => Ok(DType::F32),
-        _ => Err(format!("unsupported --dtype '{s}' (expected f16 or f32)")),
+        _ => Err(format!("unsupported --dtype '{s}' (expected f16, bf16, or f32)")),
     }
 }
 
@@ -373,6 +374,7 @@ mod tests {
         assert_eq!(parse_args(&["--help"]).unwrap(), CliAction::Help);
         assert_eq!(parse_args(&["-V"]).unwrap(), CliAction::Version);
         assert_eq!(parse_args(&["info"]).unwrap(), CliAction::Info);
+        assert_eq!(parse_dtype("bf16").unwrap(), DType::BF16);
 
         let r = match parse_args(&[
             "run",

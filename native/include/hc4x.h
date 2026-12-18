@@ -82,6 +82,7 @@ extern "C" {
 #define HC4J_DTYPE_I32           0U
 #define HC4J_DTYPE_F32           1U
 #define HC4J_DTYPE_F16           2U
+#define HC4J_DTYPE_BF16          3U
 
 /* Block quantization formats (dispatch_dequantize_f32, dispatch_matmul_f32_quant, dispatch_embedding_quant) */
 #define HC4X_QUANT_Q4_0          0U
@@ -486,8 +487,11 @@ int32_t dispatch_where(uint64_t id_cond, uint64_t id_x, uint64_t id_y, uint64_t 
 int32_t dispatch_cast(uint64_t id_src, uint64_t id_out, uint64_t length, uint32_t src_dtype, uint32_t dst_dtype);
 int32_t dispatch_cast_f32_to_f16(uint64_t id_src, uint64_t id_out, uint64_t length);
 int32_t dispatch_cast_f16_to_f32(uint64_t id_src, uint64_t id_out, uint64_t length);
+int32_t dispatch_cast_f32_to_bf16(uint64_t id_src, uint64_t id_out, uint64_t length);
+int32_t dispatch_cast_bf16_to_f32(uint64_t id_src, uint64_t id_out, uint64_t length);
 int32_t dispatch_copy_strided(uint64_t src, uint64_t out, uint64_t src_offset, uint32_t rank,
                               const uint32_t* shape, const uint32_t* src_strides, size_t len);
+int32_t dispatch_copy_packed(uint64_t src, uint64_t out, uint64_t len);
 
 /* ========================================================================= */
 /* 7. Linear Algebra (6 symbols)                                             */

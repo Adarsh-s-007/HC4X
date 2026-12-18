@@ -694,6 +694,19 @@ public final class NativeEngine {
         }
     }
 
+    public static void copyPacked(long src, long out, long len) {
+        ensureInitialized();
+        if (len == 0) return;
+        try {
+            int status = NativeBindings.dispatchCopyPacked(src, out, len);
+            checkStatus(status, "copyPacked");
+        } catch (Throwable t) {
+            if (t instanceof RuntimeException re) throw re;
+            if (t instanceof Error err) throw err;
+            throw new RuntimeException("HC4J packed copy failed", t);
+        }
+    }
+
     public static EngineStats engineStats() {
         ensureInitialized();
         try (Arena arena = Arena.ofConfined()) {

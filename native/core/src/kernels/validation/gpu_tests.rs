@@ -3227,6 +3227,7 @@ fn flash_prefill_attn_gpu_parity() {
                 Nn::kv_cache_append_f16(&v_cache, &v_new_t, pos_offset as u32).unwrap();
             }
             DType::I32 => unreachable!(),
+            DType::BF16 => unreachable!(),
         }
 
         for &(win, softcap) in &[(0u32, 0.0f32), (4u32, 30.0f32)] {

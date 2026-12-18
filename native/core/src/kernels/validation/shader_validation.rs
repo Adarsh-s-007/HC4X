@@ -5,7 +5,9 @@
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 use crate::engine::SubgroupVariant;
-use crate::kernels::elementwise::{COPY_STRIDED_WGSL, generate_unary_shader, generate_unary_shader_with};
+use crate::kernels::elementwise::{
+    COPY_PACKED_WGSL, COPY_STRIDED_WGSL, generate_unary_shader, generate_unary_shader_with,
+};
 use crate::kernels::fusion::{self, op};
 use crate::kernels::linalg::batched::BATCHED_TILED16_WGSL;
 use crate::kernels::linalg::f16_matmul::{
@@ -18,9 +20,10 @@ use crate::kernels::linalg::matmul::{
     TILE_64, TILE_128, TILED16_WGSL, TRANSPOSE_WGSL, gemv_cols_wgsl, gemv_rows_wgsl, register_kernel_wgsl,
 };
 use crate::kernels::math::{
-    CAST_F16_TO_F32_WGSL, CAST_F32_TO_F16_WGSL, CAST_F32_TO_I32_WGSL, CAST_I32_TO_F32_WGSL, DataType,
-    SIGN_F32_PRELUDE, generate_compare_shader, generate_elem_shader, generate_functional_binary_shader,
-    generate_same_dtype_copy_wgsl, generate_unary_i32_shader, generate_where_shader,
+    CAST_BF16_TO_F32_WGSL, CAST_F16_TO_F32_WGSL, CAST_F32_TO_BF16_WGSL, CAST_F32_TO_F16_WGSL,
+    CAST_F32_TO_I32_WGSL, CAST_I32_TO_F32_WGSL, DataType, SIGN_F32_PRELUDE, generate_compare_shader,
+    generate_elem_shader, generate_functional_binary_shader, generate_same_dtype_copy_wgsl,
+    generate_unary_i32_shader, generate_where_shader,
 };
 use crate::kernels::nn::{
     Activation, RowOp, gated_act_mul_split_wgsl, gated_act_mul_wgsl, residual_rms_norm_wgsl,
@@ -64,6 +67,7 @@ fn unary_suites() {
 #[test]
 fn strided_copy_shader() {
     validate("copy_strided", COPY_STRIDED_WGSL);
+    validate("copy_packed", COPY_PACKED_WGSL);
 }
 
 #[test]
@@ -259,6 +263,8 @@ fn where_suite() {
 fn cast_suite() {
     validate("cast_f32_to_i32", CAST_F32_TO_I32_WGSL);
     validate("cast_i32_to_f32", CAST_I32_TO_F32_WGSL);
+    validate("cast_f32_to_bf16", CAST_F32_TO_BF16_WGSL);
+    validate("cast_bf16_to_f32", CAST_BF16_TO_F32_WGSL);
     validate("cast_f32_to_f32", &generate_same_dtype_copy_wgsl(DataType::F32));
     validate("cast_i32_to_i32", &generate_same_dtype_copy_wgsl(DataType::I32));
 }

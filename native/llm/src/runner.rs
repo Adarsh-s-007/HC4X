@@ -117,6 +117,9 @@ impl LlmRunner {
             DType::I32 => {
                 return Err(Hc4jError::InvalidParam("KV cache dtype must be F16 or F32"));
             }
+            DType::BF16 => {
+                return Err(Hc4jError::InvalidParam("BF16 KV caches are not supported yet"));
+            }
         }
         let cap = max_seq_len.max(1).min(config.max_position_embeddings.max(1));
         let mut k_caches = Vec::with_capacity(config.num_hidden_layers);
@@ -351,6 +354,7 @@ impl LlmRunner {
                         Nn::kv_cache_append(&self.v_caches[layer_idx], &v_3d, pos as u32)?;
                     }
                     DType::I32 => unreachable!(),
+                    DType::BF16 => unreachable!(),
                 }
                 (q_rope, k_rope, v_3d)
             };
@@ -428,6 +432,7 @@ impl LlmRunner {
                         attn_scale,
                     )?,
                     DType::I32 => unreachable!(),
+                    DType::BF16 => unreachable!(),
                 }
             } else {
                 // Single-dispatch fused FlashAttention Prefill / sliding-window / softcap path
@@ -546,6 +551,7 @@ impl LlmRunner {
                     .contiguous()?,
             ),
             DType::I32 => unreachable!(),
+            DType::BF16 => unreachable!(),
         };
         Ok((k_t.to_f32_vec()?, v_t.to_f32_vec()?))
     }

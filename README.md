@@ -106,6 +106,7 @@ hc4x bench --quick
 
 Useful runtime flags & environment knobs for `hc4x run` / `hc4x serve`:
 - `--backend <auto|vulkan-fast|wgpu>` — auto-select bare-metal `ash` `vulkan-fast` on Linux/Windows Vulkan (`auto`, default) or force `wgpu`.
+- `--dtype <f16|bf16|f32>` — target floating-point model weight storage (`f16` by default); BF16 weights use packed storage with F32 math on `wgpu` (not yet supported by `vulkan-fast`).
 - `--kv-dtype <f16|f32>` — `F16` KV cache by default (halves KV VRAM and doubles decode attention bandwidth).
 - `--profile` — prints CPU encode time and per-stage `VkQueryPool` GPU timestamps (`norm`, `qkv`, `rope_kv`, `attn`, `o_proj`, `mlp`, `lm_head`, `argmax`).
 - `--distributed [ranks]` — enables persistent zero-reupload Split-KV decode + Tensor-Parallel MLP across GPUs (`0` = auto-detect).

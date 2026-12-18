@@ -1729,7 +1729,7 @@ fn multi_gpu_tp_mlp_q4k_f16_f32_parity_and_allreduce_proof() {
         }
         sw.write_to_file(hf_dir.join("model.safetensors")).unwrap();
 
-        for w_dtype in [DType::F16, DType::F32] {
+        for w_dtype in [DType::F16, DType::BF16, DType::F32] {
             let (mut r_single, _, _) = Model::load_with_dtype(&hf_dir, w_dtype).unwrap().into_runner_with_kv_dtype(64, DType::F32).unwrap();
             let (mut r_tp, _, _) = Model::load_with_dtype(&hf_dir, w_dtype).unwrap().into_runner_with_kv_dtype(64, DType::F32).unwrap();
             let coll = Arc::new(Collective::open(2).unwrap());
