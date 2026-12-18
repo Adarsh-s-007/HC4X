@@ -729,7 +729,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#
     }
 }
-}
 
 /// Single-pass online-softmax GQA Decode Attention (`M = 1`) and FlashAttention Prefill (`M >= 1`).
 /// Bindings: `0: Q [M, H_q * D_h] (f32)`, `1: K_cache`, `2: V_cache`, `3: Out [M, H_q * D_h] (f32)`.
@@ -2026,7 +2025,6 @@ mod tests {
                             f,
                         )
                         .expect("bf16 attn spv");
-                    }
                     }
                 }
             }
