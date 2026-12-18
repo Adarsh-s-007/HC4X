@@ -133,6 +133,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 pub enum AttnSubgroupMode {
     /// Fixed 32-lane subgroups (`min == 32 && max == 32 && subgroup_arithmetic`).
     FixedWave32,
+    /// Fixed 64-lane subgroups (`min == 64 && max == 64 && subgroup_arithmetic`, e.g. AMD wave64).
+    FixedWave64,
     /// Variable subgroup size (`min >= 8 && max <= 32 && subgroup_arithmetic`, e.g. Intel UHD 620).
     DynamicSubgroup,
     /// Portable non-subgroup fallback using shared-memory tree reductions.
@@ -549,21 +551,252 @@ fn pack2_bf16(v: vec2<f32>) -> u32 {
     )
 }
 
+/// Computes the 1D X-workgroup dispatch count for [`wgsl_rope_kv_append`].
+pub const fn rope_kv_append_dispatch_x(
+    is_f16: bool,
+    m: usize,
+    h_kv: usize,
+    head_dim: usize,
+) -> u32 {
+    let per_head = if is_f16 { head_dim / 2 } else { head_dim };
+    let total = m * h_kv * per_head;
+    (total as u32).div_ceil(256)
+}
+
+/// Fused RoPE(`K`) + `K`/`V` KV-cache append (`[M, H_kv * D_h]` -> `[H_kv, max_seq, D_h]`).
+/// Supports both `F16` (`u32` packed pairs) and `F32` KV caches, and both NeoX half-split
+/// (`interleaved == 0`, requires `(rope_dim / 2) % 2 == 0` for `F16`) and interleaved
+/// (`interleaved != 0`) rotary pairings with zero intermediate `K` buffer writes or races!
+///
+/// Bindings (identical to `kv_append`, arity `4`):
+/// `0: K_in (f32)`, `1: V_in (f32)`, `2: K_cache (u32 or f32)`, `3: V_cache (u32 or f32)`.
+/// Push constants (`32` bytes): `{ m, h_kv, head_dim, rope_dim, max_seq, pos_offset, theta, interleaved }`.
+pub fn wgsl_rope_kv_append(is_f16: bool) -> &'static str {
+    if is_f16 {
+        r#"
+struct Pc {
+    m: u32,
+    h_kv: u32,
+    head_dim: u32,
+    rope_dim: u32,
+    max_seq: u32,
+    pos_offset: u32,
+    theta: f32,
+    interleaved: u32,
+}
+var<immediate> pc: Pc;
+
+@group(0) @binding(0) var<storage, read> K_in: array<f32>;
+@group(0) @binding(1) var<storage, read> V_in: array<f32>;
+@group(0) @binding(2) var<storage, read_write> K_cache: array<u32>;
+@group(0) @binding(3) var<storage, read_write> V_cache: array<u32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let hd2 = pc.head_dim >> 1u;
+    let total = pc.m * pc.h_kv * hd2;
+    let idx = gid.x;
+    if (idx >= total) {
+        return;
+    }
+    let per_tok = pc.h_kv * hd2;
+    let t = idx / per_tok;
+    let rem = idx - t * per_tok;
+    let h = rem / hd2;
+    let p = rem - h * hd2;
+
+    let half_rope = pc.rope_dim >> 1u;
+    let src_base = (t * pc.h_kv + h) * pc.head_dim;
+    let dst_base = (h * pc.max_seq + pc.pos_offset + t) * hd2;
+    let pos = f32(pc.pos_offset + t);
+
+    if (pc.interleaved != 0u) {
+        let s0 = src_base + p * 2u;
+        let v0 = V_in[s0];
+        let v1 = V_in[s0 + 1u];
+        V_cache[dst_base + p] = pack2x16float(vec2<f32>(v0, v1));
+        var k0 = K_in[s0];
+        var k1 = K_in[s0 + 1u];
+        if (p < half_rope) {
+            let freq = 1.0 / pow(pc.theta, f32(2u * p) / f32(pc.rope_dim));
+            let angle = pos * freq;
+            let c = cos(angle);
+            let s = sin(angle);
+            let r0 = k0 * c - k1 * s;
+            let r1 = k0 * s + k1 * c;
+            k0 = r0;
+            k1 = r1;
+        }
+        K_cache[dst_base + p] = pack2x16float(vec2<f32>(k0, k1));
+    } else {
+        let quarter_rope = half_rope >> 1u;
+        if (p < quarter_rope) {
+            let d0 = p * 2u;
+            let d1 = d0 + 1u;
+            let f0 = 1.0 / pow(pc.theta, f32(2u * d0) / f32(pc.rope_dim));
+            let f1 = 1.0 / pow(pc.theta, f32(2u * d1) / f32(pc.rope_dim));
+            let a0 = pos * f0;
+            let a1 = pos * f1;
+            let c0 = cos(a0);
+            let s0 = sin(a0);
+            let c1 = cos(a1);
+            let s1 = sin(a1);
+
+            let lo0 = K_in[src_base + d0];
+            let hi0 = K_in[src_base + d0 + half_rope];
+            let lo1 = K_in[src_base + d1];
+            let hi1 = K_in[src_base + d1 + half_rope];
+
+            let r_lo0 = lo0 * c0 - hi0 * s0;
+            let r_hi0 = lo0 * s0 + hi0 * c0;
+            let r_lo1 = lo1 * c1 - hi1 * s1;
+            let r_hi1 = lo1 * s1 + hi1 * c1;
+
+            let p_hi = p + quarter_rope;
+            K_cache[dst_base + p] = pack2x16float(vec2<f32>(r_lo0, r_lo1));
+            K_cache[dst_base + p_hi] = pack2x16float(vec2<f32>(r_hi0, r_hi1));
+            V_cache[dst_base + p] =
+                pack2x16float(vec2<f32>(V_in[src_base + d0], V_in[src_base + d1]));
+            V_cache[dst_base + p_hi] = pack2x16float(vec2<f32>(
+                V_in[src_base + d0 + half_rope],
+                V_in[src_base + d1 + half_rope],
+            ));
+        } else if (p >= half_rope) {
+            let s0 = src_base + p * 2u;
+            K_cache[dst_base + p] =
+                pack2x16float(vec2<f32>(K_in[s0], K_in[s0 + 1u]));
+            V_cache[dst_base + p] =
+                pack2x16float(vec2<f32>(V_in[s0], V_in[s0 + 1u]));
+        }
+    }
+}
+"#
+    } else {
+        r#"
+struct Pc {
+    m: u32,
+    h_kv: u32,
+    head_dim: u32,
+    rope_dim: u32,
+    max_seq: u32,
+    pos_offset: u32,
+    theta: f32,
+    interleaved: u32,
+}
+var<immediate> pc: Pc;
+
+@group(0) @binding(0) var<storage, read> K_in: array<f32>;
+@group(0) @binding(1) var<storage, read> V_in: array<f32>;
+@group(0) @binding(2) var<storage, read_write> K_cache: array<f32>;
+@group(0) @binding(3) var<storage, read_write> V_cache: array<f32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let total = pc.m * pc.h_kv * pc.head_dim;
+    let idx = gid.x;
+    if (idx >= total) {
+        return;
+    }
+    let per_tok = pc.h_kv * pc.head_dim;
+    let t = idx / per_tok;
+    let rem = idx - t * per_tok;
+    let h = rem / pc.head_dim;
+    let d = rem - h * pc.head_dim;
+
+    let half_rope = pc.rope_dim >> 1u;
+    let src_base = (t * pc.h_kv + h) * pc.head_dim;
+    let dst_base = (h * pc.max_seq + pc.pos_offset + t) * pc.head_dim;
+
+    if (d < half_rope) {
+        let pos = f32(pc.pos_offset + t);
+        let freq = 1.0 / pow(pc.theta, f32(2u * d) / f32(pc.rope_dim));
+        let angle = pos * freq;
+        let c = cos(angle);
+        let s = sin(angle);
+        let o0 = select(d, 2u * d, pc.interleaved != 0u);
+        let o1 = select(d + half_rope, 2u * d + 1u, pc.interleaved != 0u);
+        let k0 = K_in[src_base + o0];
+        let k1 = K_in[src_base + o1];
+        K_cache[dst_base + o0] = k0 * c - k1 * s;
+        K_cache[dst_base + o1] = k0 * s + k1 * c;
+        V_cache[dst_base + o0] = V_in[src_base + o0];
+        V_cache[dst_base + o1] = V_in[src_base + o1];
+    } else if (d >= pc.rope_dim) {
+        K_cache[dst_base + d] = K_in[src_base + d];
+        V_cache[dst_base + d] = V_in[src_base + d];
+    }
+}
+"#
+    }
+}
+}
+
 /// Single-pass online-softmax GQA Decode Attention (`M = 1`) and FlashAttention Prefill (`M >= 1`).
 /// Bindings: `0: Q [M, H_q * D_h] (f32)`, `1: K_cache`, `2: V_cache`, `3: Out [M, H_q * D_h] (f32)`.
 /// Dispatch: `(h_q, m, 1)`.
-/// Supports `D_h <= 256`, packed `F16`/`BF16` (`u32`) or `F32` KV caches, `sliding_window`, `softcap`, and causal masking.
-pub fn wgsl_attention_online_softmax(
+/// Supports `D_h <= max_hd` (`128` or `256`), packed `F16` (`u32`) or `F32`
+/// KV caches, `sliding_window`, `softcap`, causal masking, and fast SFU softmax.
+/// BF16 uses the packed-cache wrapper below.
+pub fn wgsl_attention_online_softmax_hd(
     is_f16_kv: bool,
     sg_mode: AttnSubgroupMode,
     is_decode: bool,
+    max_hd: u32,
 ) -> String {
+    let hd_cap = if max_hd <= 128 { 128u32 } else { 256u32 };
     match sg_mode {
-        AttnSubgroupMode::FixedWave32 => {
+        AttnSubgroupMode::FixedWave32 | AttnSubgroupMode::FixedWave64 => {
+            let sg_size: u32 = if sg_mode == AttnSubgroupMode::FixedWave64 { 64 } else { 32 };
+            let sg_shift: u32 = sg_size.trailing_zeros();
+            let sg_mask: u32 = sg_size - 1;
             let wg_size: u32 = if is_decode { 256 } else { 128 };
-            let num_warps: u32 = wg_size / 32;
-            let smem_out_len = num_warps * 256;
+            let num_warps: u32 = wg_size / sg_size;
+            let smem_out_len = num_warps * hd_cap;
             if is_f16_kv {
+                let n_vec2: u32 = (hd_cap / 2).div_ceil(sg_size);
+                let mut q_decls = String::new();
+                let mut q_loads = String::new();
+                let mut acc_decls = String::new();
+                let mut k_dots = String::new();
+                let mut v_accs = String::new();
+                let mut sm_stores = String::new();
+                let mut o_decls = String::new();
+                let mut o_merges = String::new();
+                let mut o_stores = String::new();
+                for v in 0..n_vec2 {
+                    let off = v * sg_size;
+                    q_decls.push_str(&format!("    var q{v} = vec2<f32>(0.0);\n"));
+                    acc_decls.push_str(&format!("    var acc{v} = vec2<f32>(0.0);\n"));
+                    o_decls.push_str(&format!("        var o{v} = vec2<f32>(0.0);\n"));
+                    let cond = if off == 0 {
+                        "lane < half_dim".to_owned()
+                    } else {
+                        format!("lane + {off}u < half_dim")
+                    };
+                    let dp = if off == 0 {
+                        "lane".to_owned()
+                    } else {
+                        format!("lane + {off}u")
+                    };
+                    q_loads.push_str(&format!(
+                        "    if ({cond}) {{ let d = q_base + ({dp}) * 2u; q{v} = vec2<f32>(Q[d], Q[d + 1u]); }}\n"
+                    ));
+                    k_dots.push_str(&format!(
+                        "        if ({cond}) {{ let kp = unpack2x16float(K_cache[kv_row + {dp}]); dot = dot + q{v}.x * kp.x + q{v}.y * kp.y; }}\n"
+                    ));
+                    v_accs.push_str(&format!(
+                        "        if ({cond}) {{ let vp = unpack2x16float(V_cache[kv_row + {dp}]); acc{v} = acc{v} * alpha + p * vp; }}\n"
+                    ));
+                    sm_stores.push_str(&format!(
+                        "    if ({cond}) {{ let idx = sm_base + ({dp}) * 2u; smem_out[idx] = acc{v}.x; smem_out[idx + 1u] = acc{v}.y; }}\n"
+                    ));
+                    o_merges.push_str(&format!(
+                        "                if ({cond}) {{ let idx = sb + ({dp}) * 2u; o{v} = o{v} + sw * vec2<f32>(smem_out[idx], smem_out[idx + 1u]); }}\n"
+                    ));
+                    o_stores.push_str(&format!(
+                        "        if ({cond}) {{ let d = q_base + ({dp}) * 2u; Out[d] = o{v}.x * inv_l; Out[d + 1u] = o{v}.y * inv_l; }}\n"
+                    ));
+                }
                 format!(
                     r#"
 struct Pc {{
@@ -600,8 +833,8 @@ fn main(
         return;
     }}
 
-    let warp = tid >> 5u;
-    let lane = tid & 31u;
+    let warp = tid >> {sg_shift}u;
+    let lane = tid & {sg_mask}u;
     let half_dim = pc.head_dim >> 1u;
     let ratio = pc.h_q / pc.h_kv;
     let kv_head = q_head / ratio;
@@ -612,109 +845,34 @@ fn main(
     }}
 
     let q_base = (q_row * pc.h_q + q_head) * pc.head_dim;
-    var q0 = vec2<f32>(0.0);
-    var q1 = vec2<f32>(0.0);
-    var q2 = vec2<f32>(0.0);
-    var q3 = vec2<f32>(0.0);
-    if (lane < half_dim) {{
-        let d = q_base + lane * 2u;
-        q0 = vec2<f32>(Q[d], Q[d + 1u]);
-    }}
-    if (half_dim > 32u && lane + 32u < half_dim) {{
-        let d = q_base + (lane + 32u) * 2u;
-        q1 = vec2<f32>(Q[d], Q[d + 1u]);
-    }}
-    if (half_dim > 64u && lane + 64u < half_dim) {{
-        let d = q_base + (lane + 64u) * 2u;
-        q2 = vec2<f32>(Q[d], Q[d + 1u]);
-    }}
-    if (half_dim > 96u && lane + 96u < half_dim) {{
-        let d = q_base + (lane + 96u) * 2u;
-        q3 = vec2<f32>(Q[d], Q[d + 1u]);
-    }}
-
+{q_decls}{q_loads}
     var m_w: f32 = -1.0e30;
     var l_w: f32 = 0.0;
-    var acc0 = vec2<f32>(0.0);
-    var acc1 = vec2<f32>(0.0);
-    var acc2 = vec2<f32>(0.0);
-    var acc3 = vec2<f32>(0.0);
-
+{acc_decls}
+    let LOG2E: f32 = 1.4426950408889634;
     for (var t = kv_begin + warp; t < kv_end; t = t + {num_warps}u) {{
         let kv_row = (kv_head * pc.max_seq + t) * half_dim;
         var dot: f32 = 0.0;
-        if (lane < half_dim) {{
-            let kp = unpack2x16float(K_cache[kv_row + lane]);
-            dot = dot + q0.x * kp.x + q0.y * kp.y;
-        }}
-        if (half_dim > 32u && lane + 32u < half_dim) {{
-            let kp = unpack2x16float(K_cache[kv_row + lane + 32u]);
-            dot = dot + q1.x * kp.x + q1.y * kp.y;
-        }}
-        if (half_dim > 64u && lane + 64u < half_dim) {{
-            let kp = unpack2x16float(K_cache[kv_row + lane + 64u]);
-            dot = dot + q2.x * kp.x + q2.y * kp.y;
-        }}
-        if (half_dim > 96u && lane + 96u < half_dim) {{
-            let kp = unpack2x16float(K_cache[kv_row + lane + 96u]);
-            dot = dot + q3.x * kp.x + q3.y * kp.y;
-        }}
-
+{k_dots}
         var score = subgroupAdd(dot) * pc.scale;
         if (pc.softcap > 0.0) {{
             score = pc.softcap * tanh(score / pc.softcap);
         }}
 
         let m_new = max(m_w, score);
-        let alpha = exp(m_w - m_new);
-        let p = exp(score - m_new);
+        let alpha = exp2((m_w - m_new) * LOG2E);
+        let p = exp2((score - m_new) * LOG2E);
         l_w = l_w * alpha + p;
         m_w = m_new;
 
-        if (lane < half_dim) {{
-            let vp = unpack2x16float(V_cache[kv_row + lane]);
-            acc0 = acc0 * alpha + p * vp;
-        }}
-        if (half_dim > 32u && lane + 32u < half_dim) {{
-            let vp = unpack2x16float(V_cache[kv_row + lane + 32u]);
-            acc1 = acc1 * alpha + p * vp;
-        }}
-        if (half_dim > 64u && lane + 64u < half_dim) {{
-            let vp = unpack2x16float(V_cache[kv_row + lane + 64u]);
-            acc2 = acc2 * alpha + p * vp;
-        }}
-        if (half_dim > 96u && lane + 96u < half_dim) {{
-            let vp = unpack2x16float(V_cache[kv_row + lane + 96u]);
-            acc3 = acc3 * alpha + p * vp;
-        }}
-    }}
+{v_accs}    }}
 
     if (lane == 0u) {{
         smem_m[warp] = m_w;
         smem_l[warp] = l_w;
     }}
-    let sm_base = warp * 256u;
-    if (lane < half_dim) {{
-        let idx = sm_base + lane * 2u;
-        smem_out[idx] = acc0.x;
-        smem_out[idx + 1u] = acc0.y;
-    }}
-    if (half_dim > 32u && lane + 32u < half_dim) {{
-        let idx = sm_base + (lane + 32u) * 2u;
-        smem_out[idx] = acc1.x;
-        smem_out[idx + 1u] = acc1.y;
-    }}
-    if (half_dim > 64u && lane + 64u < half_dim) {{
-        let idx = sm_base + (lane + 64u) * 2u;
-        smem_out[idx] = acc2.x;
-        smem_out[idx + 1u] = acc2.y;
-    }}
-    if (half_dim > 96u && lane + 96u < half_dim) {{
-        let idx = sm_base + (lane + 96u) * 2u;
-        smem_out[idx] = acc3.x;
-        smem_out[idx + 1u] = acc3.y;
-    }}
-    workgroupBarrier();
+    let sm_base = warp * {hd_cap}u;
+{sm_stores}    workgroupBarrier();
 
     if (warp == 0u) {{
         var m_glob: f32 = -1.0e30;
@@ -724,60 +882,64 @@ fn main(
             }}
         }}
         var l_glob: f32 = 0.0;
-        var o0 = vec2<f32>(0.0);
-        var o1 = vec2<f32>(0.0);
-        var o2 = vec2<f32>(0.0);
-        var o3 = vec2<f32>(0.0);
-        for (var w = 0u; w < {num_warps}u; w = w + 1u) {{
+{o_decls}        for (var w = 0u; w < {num_warps}u; w = w + 1u) {{
             let lw = smem_l[w];
             if (lw > 0.0) {{
-                let sw = exp(smem_m[w] - m_glob);
+                let sw = exp2((smem_m[w] - m_glob) * LOG2E);
                 l_glob = l_glob + lw * sw;
-                let sb = w * 256u;
-                if (lane < half_dim) {{
-                    let idx = sb + lane * 2u;
-                    o0 = o0 + sw * vec2<f32>(smem_out[idx], smem_out[idx + 1u]);
-                }}
-                if (half_dim > 32u && lane + 32u < half_dim) {{
-                    let idx = sb + (lane + 32u) * 2u;
-                    o1 = o1 + sw * vec2<f32>(smem_out[idx], smem_out[idx + 1u]);
-                }}
-                if (half_dim > 64u && lane + 64u < half_dim) {{
-                    let idx = sb + (lane + 64u) * 2u;
-                    o2 = o2 + sw * vec2<f32>(smem_out[idx], smem_out[idx + 1u]);
-                }}
-                if (half_dim > 96u && lane + 96u < half_dim) {{
-                    let idx = sb + (lane + 96u) * 2u;
-                    o3 = o3 + sw * vec2<f32>(smem_out[idx], smem_out[idx + 1u]);
-                }}
-            }}
+                let sb = w * {hd_cap}u;
+{o_merges}            }}
         }}
         let inv_l = select(0.0, 1.0 / l_glob, l_glob > 0.0);
-        if (lane < half_dim) {{
-            let d = q_base + lane * 2u;
-            Out[d] = o0.x * inv_l;
-            Out[d + 1u] = o0.y * inv_l;
-        }}
-        if (half_dim > 32u && lane + 32u < half_dim) {{
-            let d = q_base + (lane + 32u) * 2u;
-            Out[d] = o1.x * inv_l;
-            Out[d + 1u] = o1.y * inv_l;
-        }}
-        if (half_dim > 64u && lane + 64u < half_dim) {{
-            let d = q_base + (lane + 64u) * 2u;
-            Out[d] = o2.x * inv_l;
-            Out[d + 1u] = o2.y * inv_l;
-        }}
-        if (half_dim > 96u && lane + 96u < half_dim) {{
-            let d = q_base + (lane + 96u) * 2u;
-            Out[d] = o3.x * inv_l;
-            Out[d + 1u] = o3.y * inv_l;
-        }}
-    }}
+{o_stores}    }}
 }}
 "#
                 )
             } else {
+                let n_f32: u32 = hd_cap.div_ceil(sg_size);
+                let mut q_decls = String::new();
+                let mut q_loads = String::new();
+                let mut acc_decls = String::new();
+                let mut k_dots = String::new();
+                let mut v_accs = String::new();
+                let mut sm_stores = String::new();
+                let mut o_decls = String::new();
+                let mut o_merges = String::new();
+                let mut o_stores = String::new();
+                for v in 0..n_f32 {
+                    let off = v * sg_size;
+                    q_decls.push_str(&format!("    var q{v}: f32 = 0.0;\n"));
+                    acc_decls.push_str(&format!("    var a{v}: f32 = 0.0;\n"));
+                    o_decls.push_str(&format!("        var o{v}: f32 = 0.0;\n"));
+                    let cond = if off == 0 {
+                        "lane < hd".to_owned()
+                    } else {
+                        format!("lane + {off}u < hd")
+                    };
+                    let dp = if off == 0 {
+                        "lane".to_owned()
+                    } else {
+                        format!("lane + {off}u")
+                    };
+                    q_loads.push_str(&format!(
+                        "    if ({cond}) {{ q{v} = Q[q_base + {dp}]; }}\n"
+                    ));
+                    k_dots.push_str(&format!(
+                        "        if ({cond}) {{ dot = dot + q{v} * K_cache[kv_row + {dp}]; }}\n"
+                    ));
+                    v_accs.push_str(&format!(
+                        "        if ({cond}) {{ a{v} = a{v} * alpha + p * V_cache[kv_row + {dp}]; }}\n"
+                    ));
+                    sm_stores.push_str(&format!(
+                        "    if ({cond}) {{ smem_out[sm_base + {dp}] = a{v}; }}\n"
+                    ));
+                    o_merges.push_str(&format!(
+                        "                if ({cond}) {{ o{v} = o{v} + sw * smem_out[sb + {dp}]; }}\n"
+                    ));
+                    o_stores.push_str(&format!(
+                        "        if ({cond}) {{ Out[q_base + {dp}] = o{v} * inv_l; }}\n"
+                    ));
+                }
                 format!(
                     r#"
 struct Pc {{
@@ -814,8 +976,8 @@ fn main(
         return;
     }}
 
-    let warp = tid >> 5u;
-    let lane = tid & 31u;
+    let warp = tid >> {sg_shift}u;
+    let lane = tid & {sg_mask}u;
     let hd = pc.head_dim;
     let ratio = pc.h_q / pc.h_kv;
     let kv_head = q_head / ratio;
@@ -826,85 +988,34 @@ fn main(
     }}
 
     let q_base = (q_row * pc.h_q + q_head) * hd;
-    var q0: f32 = 0.0; var q1: f32 = 0.0; var q2: f32 = 0.0; var q3: f32 = 0.0;
-    var q4: f32 = 0.0; var q5: f32 = 0.0; var q6: f32 = 0.0; var q7: f32 = 0.0;
-    if (lane < hd) {{ q0 = Q[q_base + lane]; }}
-    if (lane + 32u < hd) {{ q1 = Q[q_base + lane + 32u]; }}
-    if (hd > 64u) {{
-        if (lane + 64u < hd) {{ q2 = Q[q_base + lane + 64u]; }}
-        if (lane + 96u < hd) {{ q3 = Q[q_base + lane + 96u]; }}
-    }}
-    if (hd > 128u) {{
-        if (lane + 128u < hd) {{ q4 = Q[q_base + lane + 128u]; }}
-        if (lane + 160u < hd) {{ q5 = Q[q_base + lane + 160u]; }}
-        if (lane + 192u < hd) {{ q6 = Q[q_base + lane + 192u]; }}
-        if (lane + 224u < hd) {{ q7 = Q[q_base + lane + 224u]; }}
-    }}
-
+{q_decls}{q_loads}
     var m_w: f32 = -1.0e30;
     var l_w: f32 = 0.0;
-    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
-    var a4: f32 = 0.0; var a5: f32 = 0.0; var a6: f32 = 0.0; var a7: f32 = 0.0;
-
+{acc_decls}
+    let LOG2E: f32 = 1.4426950408889634;
     for (var t = kv_begin + warp; t < kv_end; t = t + {num_warps}u) {{
         let kv_row = (kv_head * pc.max_seq + t) * hd;
         var dot: f32 = 0.0;
-        if (lane < hd) {{ dot = dot + q0 * K_cache[kv_row + lane]; }}
-        if (lane + 32u < hd) {{ dot = dot + q1 * K_cache[kv_row + lane + 32u]; }}
-        if (hd > 64u) {{
-            if (lane + 64u < hd) {{ dot = dot + q2 * K_cache[kv_row + lane + 64u]; }}
-            if (lane + 96u < hd) {{ dot = dot + q3 * K_cache[kv_row + lane + 96u]; }}
-        }}
-        if (hd > 128u) {{
-            if (lane + 128u < hd) {{ dot = dot + q4 * K_cache[kv_row + lane + 128u]; }}
-            if (lane + 160u < hd) {{ dot = dot + q5 * K_cache[kv_row + lane + 160u]; }}
-            if (lane + 192u < hd) {{ dot = dot + q6 * K_cache[kv_row + lane + 192u]; }}
-            if (lane + 224u < hd) {{ dot = dot + q7 * K_cache[kv_row + lane + 224u]; }}
-        }}
-
+{k_dots}
         var score = subgroupAdd(dot) * pc.scale;
         if (pc.softcap > 0.0) {{
             score = pc.softcap * tanh(score / pc.softcap);
         }}
 
         let m_new = max(m_w, score);
-        let alpha = exp(m_w - m_new);
-        let p = exp(score - m_new);
+        let alpha = exp2((m_w - m_new) * LOG2E);
+        let p = exp2((score - m_new) * LOG2E);
         l_w = l_w * alpha + p;
         m_w = m_new;
 
-        if (lane < hd) {{ a0 = a0 * alpha + p * V_cache[kv_row + lane]; }}
-        if (lane + 32u < hd) {{ a1 = a1 * alpha + p * V_cache[kv_row + lane + 32u]; }}
-        if (hd > 64u) {{
-            if (lane + 64u < hd) {{ a2 = a2 * alpha + p * V_cache[kv_row + lane + 64u]; }}
-            if (lane + 96u < hd) {{ a3 = a3 * alpha + p * V_cache[kv_row + lane + 96u]; }}
-        }}
-        if (hd > 128u) {{
-            if (lane + 128u < hd) {{ a4 = a4 * alpha + p * V_cache[kv_row + lane + 128u]; }}
-            if (lane + 160u < hd) {{ a5 = a5 * alpha + p * V_cache[kv_row + lane + 160u]; }}
-            if (lane + 192u < hd) {{ a6 = a6 * alpha + p * V_cache[kv_row + lane + 192u]; }}
-            if (lane + 224u < hd) {{ a7 = a7 * alpha + p * V_cache[kv_row + lane + 224u]; }}
-        }}
-    }}
+{v_accs}    }}
 
     if (lane == 0u) {{
         smem_m[warp] = m_w;
         smem_l[warp] = l_w;
     }}
-    let sm_base = warp * 256u;
-    if (lane < hd) {{ smem_out[sm_base + lane] = a0; }}
-    if (lane + 32u < hd) {{ smem_out[sm_base + lane + 32u] = a1; }}
-    if (hd > 64u) {{
-        if (lane + 64u < hd) {{ smem_out[sm_base + lane + 64u] = a2; }}
-        if (lane + 96u < hd) {{ smem_out[sm_base + lane + 96u] = a3; }}
-    }}
-    if (hd > 128u) {{
-        if (lane + 128u < hd) {{ smem_out[sm_base + lane + 128u] = a4; }}
-        if (lane + 160u < hd) {{ smem_out[sm_base + lane + 160u] = a5; }}
-        if (lane + 192u < hd) {{ smem_out[sm_base + lane + 192u] = a6; }}
-        if (lane + 224u < hd) {{ smem_out[sm_base + lane + 224u] = a7; }}
-    }}
-    workgroupBarrier();
+    let sm_base = warp * {hd_cap}u;
+{sm_stores}    workgroupBarrier();
 
     if (warp == 0u) {{
         var m_glob: f32 = -1.0e30;
@@ -914,51 +1025,30 @@ fn main(
             }}
         }}
         var l_glob: f32 = 0.0;
-        var o0: f32 = 0.0; var o1: f32 = 0.0; var o2: f32 = 0.0; var o3: f32 = 0.0;
-        var o4: f32 = 0.0; var o5: f32 = 0.0; var o6: f32 = 0.0; var o7: f32 = 0.0;
-        for (var w = 0u; w < {num_warps}u; w = w + 1u) {{
+{o_decls}        for (var w = 0u; w < {num_warps}u; w = w + 1u) {{
             let lw = smem_l[w];
             if (lw > 0.0) {{
-                let sw = exp(smem_m[w] - m_glob);
+                let sw = exp2((smem_m[w] - m_glob) * LOG2E);
                 l_glob = l_glob + lw * sw;
-                let sb = w * 256u;
-                if (lane < hd) {{ o0 = o0 + sw * smem_out[sb + lane]; }}
-                if (lane + 32u < hd) {{ o1 = o1 + sw * smem_out[sb + lane + 32u]; }}
-                if (hd > 64u) {{
-                    if (lane + 64u < hd) {{ o2 = o2 + sw * smem_out[sb + lane + 64u]; }}
-                    if (lane + 96u < hd) {{ o3 = o3 + sw * smem_out[sb + lane + 96u]; }}
-                }}
-                if (hd > 128u) {{
-                    if (lane + 128u < hd) {{ o4 = o4 + sw * smem_out[sb + lane + 128u]; }}
-                    if (lane + 160u < hd) {{ o5 = o5 + sw * smem_out[sb + lane + 160u]; }}
-                    if (lane + 192u < hd) {{ o6 = o6 + sw * smem_out[sb + lane + 192u]; }}
-                    if (lane + 224u < hd) {{ o7 = o7 + sw * smem_out[sb + lane + 224u]; }}
-                }}
-            }}
+                let sb = w * {hd_cap}u;
+{o_merges}            }}
         }}
         let inv_l = select(0.0, 1.0 / l_glob, l_glob > 0.0);
-        if (lane < hd) {{ Out[q_base + lane] = o0 * inv_l; }}
-        if (lane + 32u < hd) {{ Out[q_base + lane + 32u] = o1 * inv_l; }}
-        if (hd > 64u) {{
-            if (lane + 64u < hd) {{ Out[q_base + lane + 64u] = o2 * inv_l; }}
-            if (lane + 96u < hd) {{ Out[q_base + lane + 96u] = o3 * inv_l; }}
-        }}
-        if (hd > 128u) {{
-            if (lane + 128u < hd) {{ Out[q_base + lane + 128u] = o4 * inv_l; }}
-            if (lane + 160u < hd) {{ Out[q_base + lane + 160u] = o5 * inv_l; }}
-            if (lane + 192u < hd) {{ Out[q_base + lane + 192u] = o6 * inv_l; }}
-            if (lane + 224u < hd) {{ Out[q_base + lane + 224u] = o7 * inv_l; }}
-        }}
-    }}
+{o_stores}    }}
 }}
 "#
                 )
             }
         }
         AttnSubgroupMode::DynamicSubgroup => {
+            let wg_size: u32 = 128;
+            let max_sgs: u32 = wg_size / 8; // min subgroup size == 8
+            let smem_out_len = max_sgs * hd_cap;
             if is_f16_kv {
-                r#"
-struct Pc {
+                let max_i: u32 = (hd_cap / 2) / 8; // 8 for hd=128, 16 for hd=256
+                format!(
+                    r#"
+struct Pc {{
     m: u32,
     h_q: u32,
     h_kv: u32,
@@ -968,7 +1058,7 @@ struct Pc {
     sliding_window: u32,
     scale: f32,
     softcap: f32,
-}
+}}
 var<immediate> pc: Pc;
 
 @group(0) @binding(0) var<storage, read> Q: array<f32>;
@@ -976,116 +1066,121 @@ var<immediate> pc: Pc;
 @group(0) @binding(2) var<storage, read> V_cache: array<u32>;
 @group(0) @binding(3) var<storage, read_write> Out: array<f32>;
 
-var<workgroup> smem_q: array<f32, 256>;
-var<workgroup> smem_m: array<f32, 8>;
-var<workgroup> smem_l: array<f32, 8>;
-var<workgroup> smem_out: array<f32, 2048>;
+var<workgroup> smem_m: array<f32, {max_sgs}>;
+var<workgroup> smem_l: array<f32, {max_sgs}>;
+var<workgroup> smem_out: array<f32, {smem_out_len}>;
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size({wg_size}, 1, 1)
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(subgroup_size) sg_size: u32,
     @builtin(subgroup_invocation_id) sg_lane: u32,
-) {
+) {{
     let tid = lid.x;
     let q_head = wid.x;
     let q_row = wid.y;
-    if (q_head >= pc.h_q || q_row >= pc.m) {
+    if (q_head >= pc.h_q || q_row >= pc.m) {{
         return;
-    }
+    }}
 
     let half_dim = pc.head_dim >> 1u;
     let ratio = pc.h_q / pc.h_kv;
     let kv_head = q_head / ratio;
     let kv_end = pc.kv_start_pos + q_row + 1u;
     var kv_begin: u32 = 0u;
-    if (pc.sliding_window > 0u && kv_end > pc.sliding_window) {
+    if (pc.sliding_window > 0u && kv_end > pc.sliding_window) {{
         kv_begin = kv_end - pc.sliding_window;
-    }
+    }}
 
     let q_base = (q_row * pc.h_q + q_head) * pc.head_dim;
-    for (var d = tid; d < pc.head_dim; d = d + 64u) {
-        smem_q[d] = Q[q_base + d];
-    }
-    workgroupBarrier();
+    var q_reg = array<vec2<f32>, {max_i}>();
+    for (var i = 0u; i < {max_i}u; i = i + 1u) {{
+        let dp = sg_lane + i * sg_size;
+        if (dp >= half_dim) {{ break; }}
+        let d = q_base + dp * 2u;
+        q_reg[i] = vec2<f32>(Q[d], Q[d + 1u]);
+    }}
 
     let sg_id = tid / sg_size;
-    let num_sgs = 64u / sg_size;
+    let num_sgs = {wg_size}u / sg_size;
+    let LOG2E: f32 = 1.4426950408889634;
 
     var m_sg: f32 = -1.0e30;
     var l_sg: f32 = 0.0;
-    var acc = array<vec2<f32>, 16>();
+    var acc = array<vec2<f32>, {max_i}>();
 
-    for (var t = kv_begin + sg_id; t < kv_end; t = t + num_sgs) {
+    for (var t = kv_begin + sg_id; t < kv_end; t = t + num_sgs) {{
         let kv_row = (kv_head * pc.max_seq + t) * half_dim;
         var dot: f32 = 0.0;
-        for (var i = 0u; i < 16u; i = i + 1u) {
+        for (var i = 0u; i < {max_i}u; i = i + 1u) {{
             let dp = sg_lane + i * sg_size;
-            if (dp >= half_dim) { break; }
+            if (dp >= half_dim) {{ break; }}
             let kp = unpack2x16float(K_cache[kv_row + dp]);
-            dot = dot + smem_q[dp * 2u] * kp.x + smem_q[dp * 2u + 1u] * kp.y;
-        }
+            dot = dot + q_reg[i].x * kp.x + q_reg[i].y * kp.y;
+        }}
         var score = subgroupAdd(dot) * pc.scale;
-        if (pc.softcap > 0.0) {
+        if (pc.softcap > 0.0) {{
             score = pc.softcap * tanh(score / pc.softcap);
-        }
+        }}
         let m_new = max(m_sg, score);
-        let alpha = exp(m_sg - m_new);
-        let p = exp(score - m_new);
+        let alpha = exp2((m_sg - m_new) * LOG2E);
+        let p = exp2((score - m_new) * LOG2E);
         l_sg = l_sg * alpha + p;
         m_sg = m_new;
 
-        for (var i = 0u; i < 16u; i = i + 1u) {
+        for (var i = 0u; i < {max_i}u; i = i + 1u) {{
             let dp = sg_lane + i * sg_size;
-            if (dp >= half_dim) { break; }
+            if (dp >= half_dim) {{ break; }}
             let vp = unpack2x16float(V_cache[kv_row + dp]);
             acc[i] = acc[i] * alpha + p * vp;
-        }
-    }
+        }}
+    }}
 
-    if (sg_lane == 0u) {
+    if (sg_lane == 0u) {{
         smem_m[sg_id] = m_sg;
         smem_l[sg_id] = l_sg;
-    }
-    let sm_base = sg_id * 256u;
-    for (var i = 0u; i < 16u; i = i + 1u) {
+    }}
+    let sm_base = sg_id * {hd_cap}u;
+    for (var i = 0u; i < {max_i}u; i = i + 1u) {{
         let dp = sg_lane + i * sg_size;
-        if (dp >= half_dim) { break; }
+        if (dp >= half_dim) {{ break; }}
         smem_out[sm_base + dp * 2u] = acc[i].x;
         smem_out[sm_base + dp * 2u + 1u] = acc[i].y;
-    }
+    }}
     workgroupBarrier();
 
     var m_glob: f32 = -1.0e30;
-    for (var s = 0u; s < num_sgs; s = s + 1u) {
-        if (smem_l[s] > 0.0) {
+    for (var s = 0u; s < num_sgs; s = s + 1u) {{
+        if (smem_l[s] > 0.0) {{
             m_glob = max(m_glob, smem_m[s]);
-        }
-    }
+        }}
+    }}
     var l_glob: f32 = 0.0;
-    for (var s = 0u; s < num_sgs; s = s + 1u) {
+    for (var s = 0u; s < num_sgs; s = s + 1u) {{
         let ls = smem_l[s];
-        if (ls > 0.0) {
-            l_glob = l_glob + ls * exp(smem_m[s] - m_glob);
-        }
-    }
+        if (ls > 0.0) {{
+            l_glob = l_glob + ls * exp2((smem_m[s] - m_glob) * LOG2E);
+        }}
+    }}
     let inv_l = select(0.0, 1.0 / l_glob, l_glob > 0.0);
-    for (var d = tid; d < pc.head_dim; d = d + 64u) {
+    for (var d = tid; d < pc.head_dim; d = d + {wg_size}u) {{
         var o: f32 = 0.0;
-        for (var s = 0u; s < num_sgs; s = s + 1u) {
-            if (smem_l[s] > 0.0) {
-                o = o + exp(smem_m[s] - m_glob) * smem_out[s * 256u + d];
-            }
-        }
+        for (var s = 0u; s < num_sgs; s = s + 1u) {{
+            if (smem_l[s] > 0.0) {{
+                o = o + exp2((smem_m[s] - m_glob) * LOG2E) * smem_out[s * {hd_cap}u + d];
+            }}
+        }}
         Out[q_base + d] = o * inv_l;
-    }
-}
+    }}
+}}
 "#
-                .to_owned()
+                )
             } else {
-                r#"
-struct Pc {
+                let max_i: u32 = hd_cap / 8; // 16 for hd=128, 32 for hd=256
+                format!(
+                    r#"
+struct Pc {{
     m: u32,
     h_q: u32,
     h_kv: u32,
@@ -1095,7 +1190,7 @@ struct Pc {
     sliding_window: u32,
     scale: f32,
     softcap: f32,
-}
+}}
 var<immediate> pc: Pc;
 
 @group(0) @binding(0) var<storage, read> Q: array<f32>;
@@ -1103,110 +1198,112 @@ var<immediate> pc: Pc;
 @group(0) @binding(2) var<storage, read> V_cache: array<f32>;
 @group(0) @binding(3) var<storage, read_write> Out: array<f32>;
 
-var<workgroup> smem_q: array<f32, 256>;
-var<workgroup> smem_m: array<f32, 8>;
-var<workgroup> smem_l: array<f32, 8>;
-var<workgroup> smem_out: array<f32, 2048>;
+var<workgroup> smem_m: array<f32, {max_sgs}>;
+var<workgroup> smem_l: array<f32, {max_sgs}>;
+var<workgroup> smem_out: array<f32, {smem_out_len}>;
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size({wg_size}, 1, 1)
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(subgroup_size) sg_size: u32,
     @builtin(subgroup_invocation_id) sg_lane: u32,
-) {
+) {{
     let tid = lid.x;
     let q_head = wid.x;
     let q_row = wid.y;
-    if (q_head >= pc.h_q || q_row >= pc.m) {
+    if (q_head >= pc.h_q || q_row >= pc.m) {{
         return;
-    }
+    }}
 
     let hd = pc.head_dim;
     let ratio = pc.h_q / pc.h_kv;
     let kv_head = q_head / ratio;
     let kv_end = pc.kv_start_pos + q_row + 1u;
     var kv_begin: u32 = 0u;
-    if (pc.sliding_window > 0u && kv_end > pc.sliding_window) {
+    if (pc.sliding_window > 0u && kv_end > pc.sliding_window) {{
         kv_begin = kv_end - pc.sliding_window;
-    }
+    }}
 
     let q_base = (q_row * pc.h_q + q_head) * hd;
-    for (var d = tid; d < hd; d = d + 64u) {
-        smem_q[d] = Q[q_base + d];
-    }
-    workgroupBarrier();
+    var q_reg = array<f32, {max_i}>();
+    for (var i = 0u; i < {max_i}u; i = i + 1u) {{
+        let d = sg_lane + i * sg_size;
+        if (d >= hd) {{ break; }}
+        q_reg[i] = Q[q_base + d];
+    }}
 
     let sg_id = tid / sg_size;
-    let num_sgs = 64u / sg_size;
+    let num_sgs = {wg_size}u / sg_size;
+    let LOG2E: f32 = 1.4426950408889634;
 
     var m_sg: f32 = -1.0e30;
     var l_sg: f32 = 0.0;
-    var acc = array<f32, 32>();
+    var acc = array<f32, {max_i}>();
 
-    for (var t = kv_begin + sg_id; t < kv_end; t = t + num_sgs) {
+    for (var t = kv_begin + sg_id; t < kv_end; t = t + num_sgs) {{
         let kv_row = (kv_head * pc.max_seq + t) * hd;
         var dot: f32 = 0.0;
-        for (var i = 0u; i < 32u; i = i + 1u) {
+        for (var i = 0u; i < {max_i}u; i = i + 1u) {{
             let d = sg_lane + i * sg_size;
-            if (d >= hd) { break; }
-            dot = dot + smem_q[d] * K_cache[kv_row + d];
-        }
+            if (d >= hd) {{ break; }}
+            dot = dot + q_reg[i] * K_cache[kv_row + d];
+        }}
         var score = subgroupAdd(dot) * pc.scale;
-        if (pc.softcap > 0.0) {
+        if (pc.softcap > 0.0) {{
             score = pc.softcap * tanh(score / pc.softcap);
-        }
+        }}
         let m_new = max(m_sg, score);
-        let alpha = exp(m_sg - m_new);
-        let p = exp(score - m_new);
+        let alpha = exp2((m_sg - m_new) * LOG2E);
+        let p = exp2((score - m_new) * LOG2E);
         l_sg = l_sg * alpha + p;
         m_sg = m_new;
 
-        for (var i = 0u; i < 32u; i = i + 1u) {
+        for (var i = 0u; i < {max_i}u; i = i + 1u) {{
             let d = sg_lane + i * sg_size;
-            if (d >= hd) { break; }
+            if (d >= hd) {{ break; }}
             acc[i] = acc[i] * alpha + p * V_cache[kv_row + d];
-        }
-    }
+        }}
+    }}
 
-    if (sg_lane == 0u) {
+    if (sg_lane == 0u) {{
         smem_m[sg_id] = m_sg;
         smem_l[sg_id] = l_sg;
-    }
-    let sm_base = sg_id * 256u;
-    for (var i = 0u; i < 32u; i = i + 1u) {
+    }}
+    let sm_base = sg_id * {hd_cap}u;
+    for (var i = 0u; i < {max_i}u; i = i + 1u) {{
         let d = sg_lane + i * sg_size;
-        if (d >= hd) { break; }
+        if (d >= hd) {{ break; }}
         smem_out[sm_base + d] = acc[i];
-    }
+    }}
     workgroupBarrier();
 
     var m_glob: f32 = -1.0e30;
-    for (var s = 0u; s < num_sgs; s = s + 1u) {
-        if (smem_l[s] > 0.0) {
+    for (var s = 0u; s < num_sgs; s = s + 1u) {{
+        if (smem_l[s] > 0.0) {{
             m_glob = max(m_glob, smem_m[s]);
-        }
-    }
+        }}
+    }}
     var l_glob: f32 = 0.0;
-    for (var s = 0u; s < num_sgs; s = s + 1u) {
+    for (var s = 0u; s < num_sgs; s = s + 1u) {{
         let ls = smem_l[s];
-        if (ls > 0.0) {
-            l_glob = l_glob + ls * exp(smem_m[s] - m_glob);
-        }
-    }
+        if (ls > 0.0) {{
+            l_glob = l_glob + ls * exp2((smem_m[s] - m_glob) * LOG2E);
+        }}
+    }}
     let inv_l = select(0.0, 1.0 / l_glob, l_glob > 0.0);
-    for (var d = tid; d < hd; d = d + 64u) {
+    for (var d = tid; d < hd; d = d + {wg_size}u) {{
         var o: f32 = 0.0;
-        for (var s = 0u; s < num_sgs; s = s + 1u) {
-            if (smem_l[s] > 0.0) {
-                o = o + exp(smem_m[s] - m_glob) * smem_out[s * 256u + d];
-            }
-        }
+        for (var s = 0u; s < num_sgs; s = s + 1u) {{
+            if (smem_l[s] > 0.0) {{
+                o = o + exp2((smem_m[s] - m_glob) * LOG2E) * smem_out[s * {hd_cap}u + d];
+            }}
+        }}
         Out[q_base + d] = o * inv_l;
-    }
-}
+    }}
+}}
 "#
-                .to_owned()
+                )
             }
         }
         AttnSubgroupMode::PortableFallback => {
@@ -1263,6 +1360,7 @@ fn main(
     var l_state: f32 = 0.0;
     var acc0 = vec2<f32>(0.0);
     var acc1 = vec2<f32>(0.0);
+    let LOG2E: f32 = 1.4426950408889634;
 
     for (var t = kv_begin; t < kv_end; t = t + 1u) {
         let kv_row = (kv_head * pc.max_seq + t) * half_dim;
@@ -1296,8 +1394,8 @@ fn main(
         }
 
         let m_new = max(m_state, score);
-        let alpha = exp(m_state - m_new);
-        let p = exp(score - m_new);
+        let alpha = exp2((m_state - m_new) * LOG2E);
+        let p = exp2((score - m_new) * LOG2E);
         l_state = l_state * alpha + p;
         m_state = m_new;
 
@@ -1375,6 +1473,7 @@ fn main(
     var m_state: f32 = -1.0e30;
     var l_state: f32 = 0.0;
     var acc = vec4<f32>(0.0);
+    let LOG2E: f32 = 1.4426950408889634;
 
     for (var t = kv_begin; t < kv_end; t = t + 1u) {
         let kv_row = (kv_head * pc.max_seq + t) * pc.head_dim;
@@ -1404,8 +1503,8 @@ fn main(
         }
 
         let m_new = max(m_state, score);
-        let alpha = exp(m_state - m_new);
-        let p = exp(score - m_new);
+        let alpha = exp2((m_state - m_new) * LOG2E);
+        let p = exp2((score - m_new) * LOG2E);
         l_state = l_state * alpha + p;
         m_state = m_new;
 
@@ -1431,10 +1530,14 @@ fn main(
 /// BF16 KV-cache variant of [`wgsl_attention_online_softmax`]. The cache uses
 /// the same two-values-per-`u32` layout as F16, but each half-word is a BF16
 /// bit pattern rather than IEEE-754 binary16.
-pub fn wgsl_attention_online_softmax_bf16(sg_mode: AttnSubgroupMode, is_decode: bool) -> String {
+pub fn wgsl_attention_online_softmax_bf16(
+    sg_mode: AttnSubgroupMode,
+    is_decode: bool,
+) -> String {
     let source = wgsl_attention_online_softmax(true, sg_mode, is_decode)
         .replace("unpack2x16float(K_cache[", "unpack2_bf16(K_cache[")
         .replace("unpack2x16float(V_cache[", "unpack2_bf16(V_cache[");
+
     source.replace(
         "var<immediate> pc: Pc;",
         r#"var<immediate> pc: Pc;
@@ -1445,6 +1548,75 @@ fn unpack2_bf16(bits: u32) -> vec2<f32> {
         bitcast<f32>(bits & 0xFFFF0000u)
     );
 }"#,
+    )
+}
+
+/// Single-pass online-softmax GQA Decode Attention (`M = 1`) and FlashAttention Prefill (`M >= 1`)
+/// supporting full `D_h <= 256`.
+pub fn wgsl_attention_online_softmax(
+    is_f16_kv: bool,
+    sg_mode: AttnSubgroupMode,
+    is_decode: bool,
+) -> String {
+    wgsl_attention_online_softmax_hd(is_f16_kv, sg_mode, is_decode, 256)
+}
+
+/// Injects a `16`-byte persistently mapped `DECODE_STATE: array<u32>` storage binding
+/// (`[token_id, pos_offset, total_len, _pad]`) into an existing WGSL kernel template with
+/// zero duplicated shader math.
+fn inject_dynamic_state(src: &str, binding_idx: u32, needle: &str, replacement: &str) -> String {
+    debug_assert!(
+        src.contains(needle),
+        "dynamic_pos template missing expected token `{needle}`"
+    );
+    let binding_decl = format!(
+        "@group(0) @binding({binding_idx}) var<storage, read> DECODE_STATE: array<u32>;\n\n@compute"
+    );
+    let replaced = src.replace(needle, replacement);
+    debug_assert!(
+        replaced.contains("@compute"),
+        "dynamic_pos template missing @compute entry"
+    );
+    replaced.replacen("@compute", &binding_decl, 1)
+}
+
+/// Dynamic-position RoPE reading `pos_offset = DECODE_STATE[1u]`.
+/// Bindings (arity `2`): `0: X (f32 read_write)`, `1: DECODE_STATE (u32 read)`.
+pub fn wgsl_rope_dyn() -> String {
+    inject_dynamic_state(wgsl_rope(), 1, "pc.pos_offset", "DECODE_STATE[1u]")
+}
+
+/// Dynamic-position `kv_append` reading `pos_start = DECODE_STATE[1u]`.
+/// Bindings (arity `5`): `0..3` identical to `kv_append`, `4: DECODE_STATE (u32 read)`.
+pub fn wgsl_kv_append_dyn(is_f16: bool) -> String {
+    inject_dynamic_state(wgsl_kv_append(is_f16), 4, "pc.pos_start", "DECODE_STATE[1u]")
+}
+
+/// Dynamic-position fused `rope_kv_append` reading `pos_offset = DECODE_STATE[1u]`.
+/// Bindings (arity `5`): `0..3` identical to `rope_kv_append`, `4: DECODE_STATE (u32 read)`.
+pub fn wgsl_rope_kv_append_dyn(is_f16: bool) -> String {
+    inject_dynamic_state(
+        wgsl_rope_kv_append(is_f16),
+        4,
+        "pc.pos_offset",
+        "DECODE_STATE[1u]",
+    )
+}
+
+/// Dynamic-position online-softmax GQA Decode Attention reading `total_len = DECODE_STATE[2u]`.
+/// Bindings (arity `5`): `0..3` identical to `attn`, `4: DECODE_STATE (u32 read)`.
+pub fn wgsl_attention_online_softmax_dyn(
+    is_f16_kv: bool,
+    sg_mode: AttnSubgroupMode,
+    is_decode: bool,
+    max_hd: u32,
+) -> String {
+    let base = wgsl_attention_online_softmax_hd(is_f16_kv, sg_mode, is_decode, max_hd);
+    inject_dynamic_state(
+        &base,
+        4,
+        "pc.kv_start_pos + q_row + 1u",
+        "DECODE_STATE[2u] + q_row",
     )
 }
 
@@ -1763,6 +1935,8 @@ mod tests {
             ("kv_append_f16", wgsl_kv_append(true)),
             ("kv_append_bf16", &kv_append_bf16),
             ("kv_append_f32", wgsl_kv_append(false)),
+            ("rope_kv_append_f16", wgsl_rope_kv_append(true)),
+            ("rope_kv_append_f32", wgsl_rope_kv_append(false)),
             ("gated_act_mul_split", wgsl_gated_act_mul_split()),
             ("gated_act_mul_sep", wgsl_gated_act_mul_sep()),
             ("split_qkv", wgsl_split_qkv()),
@@ -1774,6 +1948,16 @@ mod tests {
         ];
         for (name, src) in cases {
             compile_wgsl_to_spv(name, src, "main", flags)
+                .unwrap_or_else(|e| panic!("failed {name}: {e}"));
+        }
+        for (name, src) in [
+            ("rope_dyn", wgsl_rope_dyn()),
+            ("kv_append_f16_dyn", wgsl_kv_append_dyn(true)),
+            ("kv_append_f32_dyn", wgsl_kv_append_dyn(false)),
+            ("rope_kv_append_f16_dyn", wgsl_rope_kv_append_dyn(true)),
+            ("rope_kv_append_f32_dyn", wgsl_rope_kv_append_dyn(false)),
+        ] {
+            compile_wgsl_to_spv(name, &src, "main", flags)
                 .unwrap_or_else(|e| panic!("failed {name}: {e}"));
         }
         for sub in [false, true] {
@@ -1796,24 +1980,45 @@ mod tests {
                 (AttnSubgroupMode::PortableFallback, false),
                 (AttnSubgroupMode::DynamicSubgroup, true),
                 (AttnSubgroupMode::FixedWave32, true),
+                (AttnSubgroupMode::FixedWave64, true),
             ] {
                 for is_dec in [false, true] {
-                    let attn = wgsl_attention_online_softmax(is_f16, mode, is_dec);
-                    let f = CompileFlags {
-                        spirv_1_6: use_sg,
-                        subgroups: use_sg,
-                        ..Default::default()
-                    };
-                    compile_wgsl_to_spv(
-                        &format!("attn_f16{is_f16}_{mode:?}_dec{is_dec}"),
-                        &attn,
-                        "main",
-                        f,
-                    )
-                    .expect("attn spv");
+                    for max_hd in [128u32, 256u32] {
+                        let attn =
+                            wgsl_attention_online_softmax_hd(is_f16, mode, is_dec, max_hd);
+                        let f = CompileFlags {
+                            spirv_1_6: use_sg,
+                            subgroups: use_sg,
+                            ..Default::default()
+                        };
+                        compile_wgsl_to_spv(
+                            &format!("attn_f16{is_f16}_{mode:?}_dec{is_dec}_hd{max_hd}"),
+                            &attn,
+                            "main",
+                            f,
+                        )
+                        .expect("attn spv");
+
+                        if is_dec {
+                            let attn_dyn =
+                                wgsl_attention_online_softmax_dyn(is_f16, mode, true, max_hd);
+                            compile_wgsl_to_spv(
+                                &format!("attn_dyn_f16{is_f16}_{mode:?}_hd{max_hd}"),
+                                &attn_dyn,
+                                "main",
+                                f,
+                            )
+                            .expect("attn dyn spv");
+                        }
+                    }
 
                     if is_f16 {
                         let bf16 = wgsl_attention_online_softmax_bf16(mode, is_dec);
+                        let f = CompileFlags {
+                            spirv_1_6: use_sg,
+                            subgroups: use_sg,
+                            ..Default::default()
+                        };
                         compile_wgsl_to_spv(
                             &format!("attn_bf16_{mode:?}_dec{is_dec}"),
                             &bf16,
@@ -1821,6 +2026,7 @@ mod tests {
                             f,
                         )
                         .expect("bf16 attn spv");
+                    }
                     }
                 }
             }

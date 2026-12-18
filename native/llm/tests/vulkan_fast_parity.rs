@@ -279,7 +279,18 @@ fn assert_arch_parity(
     );
     let _ = prof_d;
 
-    // 3. End-to-end streaming via UnifiedLlmRunner (LlmBackend::VulkanFast)
+    // 3. Verify pre-recorded reusable Decode graph produces bit-identical tokens to dynamic
+    //    recording across 4 autoregressive steps AND after `reset_kv_cache()`.
+    let run_greedy_seq = |runner: &mut VulkanFastRunner, first: u32, prof: bool| -> Vec<u32> {
+        let mut out = Vec::with_capacity(4);
+        let mut tok = first;
+        for step in 0..4usize {
+            let (next, _, _) = runner.decode_step(tok, prompt.len() + step, true, prof).unwrap();
+            tok = next.unwrap();
+            out.push(tok);
+        }
+        out
+    };
     vf_runner.reset_kv_cache();
     let (opt_greedy_tok, _, _) = vf_runner.prefill_last(&prompt, 0, true, false).unwrap();
     let expected_argmax = vf_logits_p
@@ -288,7 +299,32 @@ fn assert_arch_parity(
         .max_by(|a, b| a.1.total_cmp(b.1))
         .unwrap()
         .0 as u32;
-    assert_eq!(opt_greedy_tok.unwrap(), expected_argmax);
+    let first_tok = opt_greedy_tok.unwrap();
+    assert_eq!(first_tok, expected_argmax);
+
+    vf_runner.set_disable_decode_graph(false);
+    let seq_graph_on = run_greedy_seq(&mut vf_runner, first_tok, true);
+
+    vf_runner.reset_kv_cache();
+    vf_runner.prefill_last(&prompt, 0, true, false).unwrap();
+    vf_runner.set_disable_decode_graph(true);
+    let seq_graph_off = run_greedy_seq(&mut vf_runner, first_tok, false);
+
+    vf_runner.reset_kv_cache();
+    vf_runner.prefill_last(&prompt, 0, true, false).unwrap();
+    vf_runner.set_disable_decode_graph(false);
+    let seq_graph_replay = run_greedy_seq(&mut vf_runner, first_tok, false);
+
+    assert_eq!(
+        seq_graph_on, seq_graph_off,
+        "{tag}: reusable Decode graph diverged from dynamic recording"
+    );
+    assert_eq!(
+        seq_graph_replay, seq_graph_off,
+        "{tag}: reusable Decode graph diverged after reset_kv_cache()"
+    );
+
+    // 4. End-to-end streaming via UnifiedLlmRunner (LlmBackend::VulkanFast)
 
     let (mut unified, _, _, _, bname) = UnifiedLlmRunner::load_with_dtype(
         &path,
