@@ -146,8 +146,9 @@ class F16AndTransformerOpsTest {
             assertArrayEquals(expectedBits, copiedRaw.toBFloatBitsArray());
         }
 
-        try (Tensor matrix = Tensor.fromArray(new float[]{1.0f, 2.0f, 3.0f, 4.0f}, 2, 2).cast(DType.bf16);
-             Tensor transposed = matrix.transpose()) {
+        try (Tensor matrixF32 = Tensor.fromArray(new float[]{1.0f, 2.0f, 3.0f, 4.0f}, 2, 2);
+             Tensor matrix = matrixF32.cast(DType.bf16);
+             Tensor transposed = matrix.transposeView()) {
             assertThrows(UnsupportedOperationException.class, transposed::copy);
         }
 

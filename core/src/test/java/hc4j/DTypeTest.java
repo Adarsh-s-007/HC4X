@@ -38,17 +38,22 @@ class DTypeTest {
 
         assertSame(ValueLayout.JAVA_SHORT, DType.f16.layout);
         assertEquals(2, DType.f16.byteSize());
+
+        assertSame(ValueLayout.JAVA_SHORT, DType.bf16.layout);
+        assertEquals(2, DType.bf16.byteSize());
     }
 
     @Test
     @DisplayName("DType enum valueOf and values consistency")
     void testEnumValues() {
         DType[] values = DType.values();
-        assertEquals(3, values.length);
+        assertEquals(4, values.length);
         assertSame(DType.i32, DType.valueOf("i32"));
         assertSame(DType.f32, DType.valueOf("f32"));
         assertSame(DType.f16, DType.valueOf("f16"));
+        assertSame(DType.bf16, DType.valueOf("bf16"));
         assertNotNull(DType.f32.toString());
         assertNotNull(DType.f16.toString());
+        assertNotNull(DType.bf16.toString());
     }
 }
