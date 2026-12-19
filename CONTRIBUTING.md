@@ -47,7 +47,7 @@ PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v
 2. **Panic-Safe C ABI (`ffi_guard`):** Every `#[unsafe(no_mangle)] pub extern "C"` symbol in [native/ffi/](native/ffi/) must match [native/include/hc4x.h](native/include/hc4x.h), wrap execution in `ffi_guard` (`ffi_guard_preserve_error` for `hc4j_last_error`), and set thread-local error text rather than unwinding across FFI.
 3. **Portable WGSL + Naga Validation:** All compute storage bindings use `var<storage, read_write>` (satisfying WebGPU aliasing rules on slab slices). Every new or edited shader must pass `naga` validation (`Capabilities::empty()` for portable WGSL 1.0 unless explicitly capability-gated). Avoid `zero_initialize_workgroup_memory` hangs on D3D12 FXC.
 4. **Strict `java.base` JPMS (`hc4j`):** `core/` must require only `java.base` (`module-info.java`), keep exported packages limited to `hc4j`, `hc4j.engine`, `hc4j.linalg`, `hc4j.nn`, `hc4j.collective`, pass `-Xdoclint:all,-missing`, and include Apache-2.0 `SLASHSTAR_STYLE` license headers on new `.java` files.
-5. **Thin SDK Rule:** Never re-implement math, WGSL kernels, split-KV merges, or Theorems 1–4 optimizer solvers inside Path A SDKs (`hc4py` or new language bindings). Route directly through the 116 symbols in `hc4x.h`.
+5. **Thin SDK Rule:** Never re-implement math, WGSL kernels, split-KV merges, or Theorems 1–4 optimizer solvers inside Path A SDKs (`hc4py` or new language bindings). Route directly through the 119 symbols in `hc4x.h`.
 
 ---
 

@@ -65,14 +65,16 @@ pub enum DType {
     I32,
     /// Packed IEEE-754 16-bit floating point (`u32` word pairs; 2 elements/word).
     F16,
+    /// Packed Brain floating-point 16-bit (`u32` word pairs; 2 elements/word).
+    BF16,
 }
 
 impl DType {
-    /// Element byte size (`4` for `F32`/`I32`, `2` for packed `F16`).
+    /// Element byte size (`4` for `F32`/`I32`, `2` for packed `F16`/`BF16`).
     pub const fn byte_size(self) -> usize {
         match self {
             DType::F32 | DType::I32 => 4,
-            DType::F16 => 2,
+            DType::F16 | DType::BF16 => 2,
         }
     }
 
@@ -81,7 +83,7 @@ impl DType {
             .checked_mul(self.byte_size() as u64)
             .ok_or(Hc4jError::InvalidParam("tensor byte size overflows"))?;
         Ok(match self {
-            DType::F16 => (raw.saturating_add(3)) & !3,
+            DType::F16 | DType::BF16 => (raw.saturating_add(3)) & !3,
             _ => raw,
         })
     }
@@ -303,6 +305,21 @@ impl Tensor {
         Ok(tensor)
     }
 
+    /// Uploads raw IEEE-754 bfloat16 bits (`u16`) into a packed `DType::BF16` tensor.
+    pub fn from_slice_bf16_bits(bits: &[u16], shape: &[usize]) -> Hc4jResult<Self> {
+        let numel = Self::checked_numel(shape)?;
+        if bits.len() != numel {
+            return Err(Hc4jError::InvalidParam("bf16 bits length does not match shape"));
+        }
+        let tensor = Self::uninit(shape, DType::BF16)?;
+        let mut bytes = Vec::with_capacity(bits.len() * 2);
+        for &b in bits {
+            bytes.extend_from_slice(&b.to_le_bytes());
+        }
+        memory::write_bytes(tensor.id(), &bytes)?;
+        Ok(tensor)
+    }
+
     pub fn id(&self) -> TensorId {
         self.guard.id
     }
@@ -344,8 +361,8 @@ impl Tensor {
         if self.is_contiguous() && self.offset == 0 {
             return Ok(self.clone());
         }
-        if self.dtype == DType::F16 {
-            return Err(Hc4jError::Unsupported("strided materialization does not support F16 views"));
+        if matches!(self.dtype, DType::F16 | DType::BF16) {
+            return Err(Hc4jError::Unsupported("strided materialization does not support F16/BF16 views"));
         }
         let out = Tensor::uninit(&self.shape, self.dtype)?;
         let shape_u32: Vec<u32> = self
@@ -499,6 +516,9 @@ impl Tensor {
 
     /// Downloads tensor contents as `Vec<f32>`.
     pub fn to_f32_vec(&self) -> Hc4jResult<Vec<f32>> {
+        if matches!(self.dtype, DType::F16 | DType::BF16) {
+            return self.to_f32()?.to_f32_vec();
+        }
         if self.dtype != DType::F32 {
             return Err(Hc4jError::InvalidParam("tensor dtype is not F32"));
         }
@@ -533,7 +553,7 @@ impl Tensor {
         self.to_i32_vec()
     }
 
-    /// Downloads raw packed bytes of a contiguous zero-offset tensor (`F32`, `I32`, or `F16`).
+    /// Downloads raw packed bytes of a contiguous zero-offset tensor.
     pub fn raw_bytes(&self) -> Hc4jResult<Vec<u8>> {
         if !self.is_contiguous() || self.offset != 0 {
             return self.contiguous()?.raw_bytes();
@@ -558,13 +578,30 @@ impl Tensor {
         Ok(out)
     }
 
-    /// Converts an `F16` (or `I32`) tensor to `F32`.
+    /// Converts an `F32` tensor to packed `BF16` storage (`u32` pairs).
+    pub fn to_bf16(&self) -> Hc4jResult<Tensor> {
+        if self.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("to_bf16 requires an F32 tensor"));
+        }
+        let src = self.contiguous()?;
+        let out = Tensor::uninit(&src.shape, DType::BF16)?;
+        kernels::math::run_cast_f32_to_bf16(src.id(), out.id(), src.numel as u64)?;
+        Ok(out)
+    }
+
+    /// Converts an `F16`, `BF16`, or `I32` tensor to `F32`.
     pub fn to_f32(&self) -> Hc4jResult<Tensor> {
         match self.dtype {
             DType::F32 => self.contiguous(),
             DType::F16 => {
                 let out = Tensor::uninit(&self.shape, DType::F32)?;
                 kernels::math::run_cast_f16_to_f32(self.id(), out.id(), self.numel as u64)?;
+                Ok(out)
+            }
+            DType::BF16 => {
+                let src = self.contiguous()?;
+                let out = Tensor::uninit(&src.shape, DType::F32)?;
+                kernels::math::run_cast_bf16_to_f32(src.id(), out.id(), src.numel as u64)?;
                 Ok(out)
             }
             DType::I32 => {
@@ -592,7 +629,9 @@ impl Tensor {
         let dtype_code = match self.dtype {
             DType::I32 => 0,
             DType::F32 => 1,
-            DType::F16 => return Err(Hc4jError::InvalidParam("binary arithmetic supports F32 and I32")),
+            DType::F16 | DType::BF16 => {
+                return Err(Hc4jError::InvalidParam("binary arithmetic supports F32 and I32"));
+            }
         };
         let a = if self.offset != 0 { self.contiguous()? } else { self.clone() };
         let b = if rhs.offset != 0 { rhs.contiguous()? } else { rhs.clone() };
@@ -796,13 +835,17 @@ impl QuantizedTensor {
 pub struct Linalg;
 
 impl Linalg {
-    /// Computes 2-D matrix multiplication `C = A @ B`. Supports `F32 @ F32` and `F32 @ F16`.
+    /// Computes 2-D matrix multiplication `C = A @ B`. The right operand may be F32, F16, or BF16.
     pub fn matmul(a: &Tensor, b: &Tensor) -> Hc4jResult<Tensor> {
         Self::matmul_ex(a, b, false, false)
     }
 
-    /// Computes 2-D or 3-D+ matrix multiplication `C = A @ B^T`. Supports `F32 @ F32` and `F32 @ F16`.
+    /// Computes 2-D or 3-D+ matrix multiplication `C = A @ B^T`; BF16 weights are converted to F32.
     pub fn matmul_transposed_b(a: &Tensor, b: &Tensor) -> Hc4jResult<Tensor> {
+        if b.dtype == DType::BF16 {
+            let b_f32 = b.to_f32()?;
+            return Self::matmul_transposed_b(a, &b_f32);
+        }
         if a.dtype != DType::F32 {
             return Err(Hc4jError::InvalidParam("matmul left operand must be F32"));
         }
@@ -845,13 +888,19 @@ impl Linalg {
             DType::F16 => {
                 kernels::linalg::run_matmul_f32_f16(ea.id(), eb.id(), out.id(), m_u32, n_u32, k_u32, FLAG_TRANS_B)?;
             }
-            DType::I32 => return Err(Hc4jError::InvalidParam("matmul does not support I32 operands")),
+            DType::I32 | DType::BF16 => {
+                return Err(Hc4jError::InvalidParam("matmul does not support I32 operands"));
+            }
         }
         Ok(out)
     }
 
     /// Computes 2-D matrix multiplication `C = op(A) @ op(B)` with explicit transpose flags.
     pub fn matmul_ex(a: &Tensor, b: &Tensor, trans_a: bool, trans_b: bool) -> Hc4jResult<Tensor> {
+        if b.dtype == DType::BF16 {
+            let b_f32 = b.to_f32()?;
+            return Self::matmul_ex(a, &b_f32, trans_a, trans_b);
+        }
         if a.shape.len() != 2 || b.shape.len() != 2 {
             return Err(Hc4jError::InvalidParam("matmul expects 2-D matrices"));
         }
@@ -894,7 +943,9 @@ impl Linalg {
                 }
                 kernels::linalg::run_matmul_f32_f16(ea.id(), eb.id(), out.id(), m_u32, n_u32, k_u32, flags)?;
             }
-            DType::I32 => return Err(Hc4jError::InvalidParam("matmul does not support I32 operands")),
+            DType::I32 | DType::BF16 => {
+                return Err(Hc4jError::InvalidParam("matmul does not support I32 operands"));
+            }
         }
         Ok(out)
     }
@@ -1220,15 +1271,21 @@ impl Nn {
         Ok(out)
     }
 
-    /// Token embedding lookup (`table` may be `F32` or packed `F16`, `indices` is `I32`).
+    /// Token embedding lookup (`table` may be `F32`, packed `F16` or `BF16`; indices are `I32`).
     pub fn embedding(table: &Tensor, indices: &Tensor) -> Hc4jResult<Tensor> {
+        if table.dtype == DType::BF16 {
+            let table_f32 = table.to_f32()?;
+            return Self::embedding(&table_f32, indices);
+        }
         if table.shape.len() != 2 || indices.dtype != DType::I32 {
             return Err(Hc4jError::InvalidParam("embedding expects 2-D table and I32 indices"));
         }
         let is_f16 = match table.dtype {
             DType::F32 => false,
             DType::F16 => true,
-            DType::I32 => return Err(Hc4jError::InvalidParam("embedding table cannot be I32")),
+            DType::I32 | DType::BF16 => {
+                return Err(Hc4jError::InvalidParam("embedding table must be floating point"));
+            }
         };
         let vocab = u32::try_from(table.shape[0]).map_err(|_| Hc4jError::InvalidParam("vocab exceeds u32"))?;
         let hidden = u32::try_from(table.shape[1]).map_err(|_| Hc4jError::InvalidParam("hidden exceeds u32"))?;
@@ -1394,6 +1451,34 @@ impl Nn {
         )
     }
 
+    /// Appends `F32` values into a packed `DType::BF16` VRAM KV cache.
+    pub fn kv_cache_append_bf16(cache: &Tensor, new_values: &Tensor, pos_offset: u32) -> Hc4jResult<()> {
+        if cache.dtype != DType::BF16 || new_values.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam(
+                "kv_cache_append_bf16 expects BF16 cache and F32 new_values",
+            ));
+        }
+        if !cache.is_contiguous() || cache.offset != 0 {
+            return Err(Hc4jError::InvalidParam("kv_cache_append_bf16 cache must be contiguous zero-offset"));
+        }
+        let en = new_values.contiguous()?;
+        if cache.shape.len() != 3 || en.shape.len() != 3 {
+            return Err(Hc4jError::InvalidParam("kv_cache_append_bf16 expects 3-D cache and new_values"));
+        }
+        if en.shape[1] != cache.shape[0] || en.shape[2] != cache.shape[2] {
+            return Err(Hc4jError::InvalidParam("kv_cache_append_bf16 shape mismatch"));
+        }
+        kernels::nn::run_kv_cache_append_bf16(
+            en.id(),
+            cache.id(),
+            u32::try_from(cache.shape[0]).map_err(|_| Hc4jError::InvalidParam("kv_heads exceeds u32"))?,
+            u32::try_from(cache.shape[1]).map_err(|_| Hc4jError::InvalidParam("max_seq_len exceeds u32"))?,
+            u32::try_from(cache.shape[2]).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?,
+            u32::try_from(en.shape[0]).map_err(|_| Hc4jError::InvalidParam("seq_len exceeds u32"))?,
+            pos_offset,
+        )
+    }
+
     /// Unpacks `[0..num_kv_heads, start_pos..start_pos + len, 0..head_dim]` from a packed
     /// `DType::F16` KV cache into a contiguous `DType::F32` `[num_kv_heads, len, head_dim]` tensor.
     pub fn kv_cache_unpack_f16(cache: &Tensor, start_pos: u32, len: u32) -> Hc4jResult<Tensor> {
@@ -1407,6 +1492,29 @@ impl Nn {
         let head_dim = u32::try_from(cache.shape[2]).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?;
         let out = Tensor::uninit(&[cache.shape[0], len as usize, cache.shape[2]], DType::F32)?;
         kernels::nn::run_kv_cache_unpack_f16(
+            cache.id(),
+            out.id(),
+            num_kv_heads,
+            max_seq_len,
+            head_dim,
+            start_pos,
+            len,
+        )?;
+        Ok(out)
+    }
+
+    /// Unpacks a packed `DType::BF16` KV cache range into contiguous `DType::F32`.
+    pub fn kv_cache_unpack_bf16(cache: &Tensor, start_pos: u32, len: u32) -> Hc4jResult<Tensor> {
+        if cache.dtype != DType::BF16 || !cache.is_contiguous() || cache.offset != 0 || cache.shape.len() != 3 {
+            return Err(Hc4jError::InvalidParam(
+                "kv_cache_unpack_bf16 expects a contiguous zero-offset 3-D BF16 cache",
+            ));
+        }
+        let num_kv_heads = u32::try_from(cache.shape[0]).map_err(|_| Hc4jError::InvalidParam("kv_heads exceeds u32"))?;
+        let max_seq_len = u32::try_from(cache.shape[1]).map_err(|_| Hc4jError::InvalidParam("max_seq_len exceeds u32"))?;
+        let head_dim = u32::try_from(cache.shape[2]).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?;
+        let out = Tensor::uninit(&[cache.shape[0], len as usize, cache.shape[2]], DType::F32)?;
+        kernels::nn::run_kv_cache_unpack_bf16(
             cache.id(),
             out.id(),
             num_kv_heads,
@@ -1512,6 +1620,54 @@ impl Nn {
         Ok(out)
     }
 
+    /// Fused decode attention reading directly from packed BF16 KV caches.
+    pub fn fused_gqa_decode_attn_bf16_kv(
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        total_len: u32,
+        scale: f32,
+    ) -> Hc4jResult<Tensor> {
+        if q.dtype != DType::F32 || k_cache.dtype != DType::BF16 || v_cache.dtype != DType::BF16 {
+            return Err(Hc4jError::InvalidParam(
+                "fused_gqa_decode_attn_bf16_kv expects F32 q and BF16 KV caches",
+            ));
+        }
+        if !k_cache.is_contiguous() || k_cache.offset != 0 || !v_cache.is_contiguous() || v_cache.offset != 0 {
+            return Err(Hc4jError::InvalidParam("KV caches must be contiguous zero-offset"));
+        }
+        if k_cache.shape.len() != 3 || k_cache.shape != v_cache.shape {
+            return Err(Hc4jError::InvalidParam("KV caches must have matching 3-D shapes"));
+        }
+        let eq = q.contiguous()?;
+        let (num_heads, head_dim, out_shape) = match *eq.shape.as_slice() {
+            [1, h, d] => (h, d, vec![1, h * d]),
+            [h, d] => (h, d, vec![h, d]),
+            _ => {
+                return Err(Hc4jError::InvalidParam(
+                    "fused_gqa_decode_attn_bf16_kv q must be [1, num_heads, head_dim] or [num_heads, head_dim]",
+                ));
+            }
+        };
+        if head_dim != k_cache.shape[2] {
+            return Err(Hc4jError::InvalidParam("fused_gqa_decode_attn_bf16_kv head_dim mismatch"));
+        }
+        let out = Tensor::uninit(&out_shape, DType::F32)?;
+        kernels::nn::run_gqa_decode_attn_bf16_kv(
+            eq.id(),
+            k_cache.id(),
+            v_cache.id(),
+            out.id(),
+            u32::try_from(num_heads).map_err(|_| Hc4jError::InvalidParam("num_heads exceeds u32"))?,
+            u32::try_from(k_cache.shape[0]).map_err(|_| Hc4jError::InvalidParam("kv_heads exceeds u32"))?,
+            u32::try_from(k_cache.shape[1]).map_err(|_| Hc4jError::InvalidParam("max_seq_len exceeds u32"))?,
+            total_len,
+            u32::try_from(head_dim).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?,
+            scale.to_bits(),
+        )?;
+        Ok(out)
+    }
+
     /// Fused FlashAttention Prefill (or sliding-window / softcap attention) reading
     /// directly from `F32` or packed `F16` VRAM KV caches `[num_kv_heads, max_seq_len, head_dim]`.
     #[allow(clippy::too_many_arguments)]
@@ -1528,12 +1684,13 @@ impl Nn {
         if q.dtype != DType::F32 {
             return Err(Hc4jError::InvalidParam("flash_prefill_attn requires F32 q"));
         }
-        let kv_is_f16 = match (k_cache.dtype, v_cache.dtype) {
-            (DType::F32, DType::F32) => false,
-            (DType::F16, DType::F16) => true,
+        let (kv_is_f16, kv_is_bf16) = match (k_cache.dtype, v_cache.dtype) {
+            (DType::F32, DType::F32) => (false, false),
+            (DType::F16, DType::F16) => (true, false),
+            (DType::BF16, DType::BF16) => (false, true),
             _ => {
                 return Err(Hc4jError::InvalidParam(
-                    "flash_prefill_attn KV caches must both be F32 or both be F16",
+                    "flash_prefill_attn KV caches must both have the same F32, F16, or BF16 dtype",
                 ));
             }
         };
@@ -1572,6 +1729,7 @@ impl Nn {
             sliding_window,
             softcap,
             kv_is_f16,
+            kv_is_bf16,
         )?;
         Ok(out)
     }

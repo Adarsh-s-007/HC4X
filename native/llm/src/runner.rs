@@ -97,7 +97,7 @@ impl LlmRunner {
         Self::new_with_kv_dtype(config, weights, max_seq_len, default_kv)
     }
 
-    /// Creates an [`LlmRunner`] with an explicit KV cache dtype (`DType::F16` or `DType::F32`).
+    /// Creates an [`LlmRunner`] with an explicit KV cache dtype (`DType::F16`, `DType::BF16`, or `DType::F32`).
     pub fn new_with_kv_dtype(
         config: ModelConfig,
         weights: ModelWeights,
@@ -106,16 +106,16 @@ impl LlmRunner {
     ) -> Hc4jResult<Self> {
         let engine = Engine::init()?;
         match kv_dtype {
-            DType::F16 => {
+            DType::F16 | DType::BF16 => {
                 if !config.head_dim.is_multiple_of(2) {
                     return Err(Hc4jError::InvalidParam(
-                        "F16 KV cache requires even head_dim",
+                        "packed KV cache requires even head_dim",
                     ));
                 }
             }
             DType::F32 => {}
             DType::I32 => {
-                return Err(Hc4jError::InvalidParam("KV cache dtype must be F16 or F32"));
+                return Err(Hc4jError::InvalidParam("KV cache dtype must be F16, BF16, or F32"));
             }
         }
         let cap = max_seq_len.max(1).min(config.max_position_embeddings.max(1));
@@ -346,6 +346,10 @@ impl LlmRunner {
                         Nn::kv_cache_append_f16(&self.k_caches[layer_idx], &k_rope, pos as u32)?;
                         Nn::kv_cache_append_f16(&self.v_caches[layer_idx], &v_3d, pos as u32)?;
                     }
+                    DType::BF16 => {
+                        Nn::kv_cache_append_bf16(&self.k_caches[layer_idx], &k_rope, pos as u32)?;
+                        Nn::kv_cache_append_bf16(&self.v_caches[layer_idx], &v_3d, pos as u32)?;
+                    }
                     DType::F32 => {
                         Nn::kv_cache_append(&self.k_caches[layer_idx], &k_rope, pos as u32)?;
                         Nn::kv_cache_append(&self.v_caches[layer_idx], &v_3d, pos as u32)?;
@@ -414,6 +418,13 @@ impl LlmRunner {
             } else if seq_len == 1 && self.config.attn_logit_softcap.is_none() && !sliding_blocks_fused {
                 match self.kv_dtype {
                     DType::F16 => Nn::fused_gqa_decode_attn_f16_kv(
+                        &q_rope,
+                        &self.k_caches[layer_idx],
+                        &self.v_caches[layer_idx],
+                        total_len as u32,
+                        attn_scale,
+                    )?,
+                    DType::BF16 => Nn::fused_gqa_decode_attn_bf16_kv(
                         &q_rope,
                         &self.k_caches[layer_idx],
                         &self.v_caches[layer_idx],
@@ -528,6 +539,10 @@ impl LlmRunner {
             DType::F16 => (
                 Nn::kv_cache_unpack_f16(&self.k_caches[layer_idx], start_pos as u32, len as u32)?,
                 Nn::kv_cache_unpack_f16(&self.v_caches[layer_idx], start_pos as u32, len as u32)?,
+            ),
+            DType::BF16 => (
+                Nn::kv_cache_unpack_bf16(&self.k_caches[layer_idx], start_pos as u32, len as u32)?,
+                Nn::kv_cache_unpack_bf16(&self.v_caches[layer_idx], start_pos as u32, len as u32)?,
             ),
             DType::F32 => (
                 self.k_caches[layer_idx]

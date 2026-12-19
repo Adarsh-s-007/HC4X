@@ -67,7 +67,7 @@ use shaders_ops::{
     AttnSubgroupMode, wgsl_add_in_place, wgsl_argmax_stage1, wgsl_argmax_stage2,
     wgsl_attention_online_softmax_dyn, wgsl_attention_online_softmax_hd, wgsl_cast_f32_to_f16,
     wgsl_embedding, wgsl_gated_act_mul_sep, wgsl_gated_act_mul_split, wgsl_kv_append,
-    wgsl_kv_append_dyn, wgsl_residual_rms_norm_opt, wgsl_rms_norm_opt, wgsl_rope, wgsl_rope_dyn,
+    wgsl_kv_append_dyn, wgsl_packed_kv_to_bf16, wgsl_residual_rms_norm_opt, wgsl_rms_norm_opt, wgsl_rope, wgsl_rope_dyn,
     wgsl_rope_kv_append, wgsl_rope_kv_append_dyn, wgsl_softcap_tanh, wgsl_split_qkv,
 };
 
@@ -119,6 +119,17 @@ pub mod pipe_names {
     pub const DECODE_ATTN_F32_DYN: &str = "decode_attn_f32_dyn";
     pub const DECODE_ATTN_F16_128_DYN: &str = "decode_attn_f16_128_dyn";
     pub const DECODE_ATTN_F32_128_DYN: &str = "decode_attn_f32_128_dyn";
+    // Packed BF16 KV-cache twins, compiled on demand by `precompile_bf16_kv_pipelines`.
+    pub const KV_APPEND_BF16: &str = "kv_append_bf16";
+    pub const KV_APPEND_BF16_DYN: &str = "kv_append_bf16_dyn";
+    pub const ROPE_KV_APPEND_BF16: &str = "rope_kv_append_bf16";
+    pub const ROPE_KV_APPEND_BF16_DYN: &str = "rope_kv_append_bf16_dyn";
+    pub const ATTN_BF16: &str = "attn_bf16";
+    pub const ATTN_BF16_128: &str = "attn_bf16_128";
+    pub const DECODE_ATTN_BF16: &str = "decode_attn_bf16";
+    pub const DECODE_ATTN_BF16_128: &str = "decode_attn_bf16_128";
+    pub const DECODE_ATTN_BF16_DYN: &str = "decode_attn_bf16_dyn";
+    pub const DECODE_ATTN_BF16_128_DYN: &str = "decode_attn_bf16_128_dyn";
     pub const GATED_SPLIT: &str = "gated_act_mul_split";
     pub const GATED_SEP: &str = "gated_act_mul_sep";
     pub const SPLIT_QKV: &str = "split_qkv";
@@ -586,11 +597,7 @@ impl VulkanFastDevice {
             .ensure_pipeline(pipe_names::MATMUL_F32_F32, 4, "main", &mm_f32_spv)?;
 
         // Subgroup-accelerated & vec4-vectorized RMSNorm / Residual-RMSNorm
-        let sg64_exact = self.is_sg64_exact();
-        let use_norm_sg = (self.ctx.caps.supports_subgroup_arithmetic
-            && self.ctx.caps.min_subgroup_size >= 8
-            && self.ctx.caps.max_subgroup_size <= 32)
-            || sg64_exact;
+        let use_norm_sg = self.use_norm_subgroups();
         let norm_flags = CompileFlags {
             spirv_1_6: self.ctx.caps.spirv_1_6_supported,
             subgroups: use_norm_sg,
@@ -666,20 +673,7 @@ impl VulkanFastDevice {
             }
         }
 
-        let sg_mode = if sg32_exact {
-            AttnSubgroupMode::FixedWave32
-        } else if sg64_exact {
-            AttnSubgroupMode::FixedWave64
-        } else if use_norm_sg {
-            AttnSubgroupMode::DynamicSubgroup
-        } else {
-            AttnSubgroupMode::PortableFallback
-        };
-        let attn_flags = CompileFlags {
-            spirv_1_6: self.ctx.caps.spirv_1_6_supported,
-            subgroups: sg_mode != AttnSubgroupMode::PortableFallback,
-            ..Default::default()
-        };
+        let (sg_mode, attn_flags) = self.attn_compile_config();
         for (name, is_f16, is_dec, max_hd) in [
             (pipe_names::ATTN_F16, true, false, 256u32),
             (pipe_names::ATTN_F32, false, false, 256),
@@ -706,6 +700,78 @@ impl VulkanFastDevice {
         }
 
         Ok(())
+    }
+
+    /// Compiles the packed `BF16` KV-cache pipelines (`kv_append`, fused `rope_kv_append`, prefill
+    /// and decode attention, plus their dynamic-position decode-graph variants).
+    ///
+    /// They are BF16 twins of the packed-`F16` kernels and are only built when a runner actually
+    /// uses a BF16 KV cache, so F16/F32 users pay no extra startup cost. Idempotent.
+    pub fn precompile_bf16_kv_pipelines(&mut self) -> Hc4jResult<()> {
+        if self.pipelines.has_pipeline(pipe_names::DECODE_ATTN_BF16_128_DYN) {
+            return Ok(());
+        }
+        let base_flags = CompileFlags {
+            spirv_1_6: self.ctx.caps.spirv_1_6_supported,
+            ..Default::default()
+        };
+        for (name, arity, f16_src) in [
+            (pipe_names::KV_APPEND_BF16, 4usize, wgsl_kv_append(true).to_owned()),
+            (pipe_names::KV_APPEND_BF16_DYN, 5, wgsl_kv_append_dyn(true)),
+            (pipe_names::ROPE_KV_APPEND_BF16, 4, wgsl_rope_kv_append(true).to_owned()),
+            (pipe_names::ROPE_KV_APPEND_BF16_DYN, 5, wgsl_rope_kv_append_dyn(true)),
+        ] {
+            let spv = compile_wgsl_to_spv(name, &wgsl_packed_kv_to_bf16(&f16_src), "main", base_flags)?;
+            self.pipelines.ensure_pipeline(name, arity, "main", &spv)?;
+        }
+
+        let (sg_mode, attn_flags) = self.attn_compile_config();
+        for (name, is_dec, max_hd) in [
+            (pipe_names::ATTN_BF16, false, 256u32),
+            (pipe_names::ATTN_BF16_128, false, 128),
+            (pipe_names::DECODE_ATTN_BF16, true, 256),
+            (pipe_names::DECODE_ATTN_BF16_128, true, 128),
+        ] {
+            let f16_src = wgsl_attention_online_softmax_hd(true, sg_mode, is_dec, max_hd);
+            let spv = compile_wgsl_to_spv(name, &wgsl_packed_kv_to_bf16(&f16_src), "main", attn_flags)?;
+            self.pipelines.ensure_pipeline(name, 4, "main", &spv)?;
+        }
+        for (name, max_hd) in [
+            (pipe_names::DECODE_ATTN_BF16_DYN, 256u32),
+            (pipe_names::DECODE_ATTN_BF16_128_DYN, 128),
+        ] {
+            let f16_src = wgsl_attention_online_softmax_dyn(true, sg_mode, true, max_hd);
+            let spv = compile_wgsl_to_spv(name, &wgsl_packed_kv_to_bf16(&f16_src), "main", attn_flags)?;
+            self.pipelines.ensure_pipeline(name, 5, "main", &spv)?;
+        }
+        Ok(())
+    }
+
+    /// Whether RMSNorm (and the dynamic-subgroup attention path) may use subgroup arithmetic.
+    fn use_norm_subgroups(&self) -> bool {
+        (self.ctx.caps.supports_subgroup_arithmetic
+            && self.ctx.caps.min_subgroup_size >= 8
+            && self.ctx.caps.max_subgroup_size <= 32)
+            || self.is_sg64_exact()
+    }
+
+    /// Subgroup strategy and compile flags shared by every online-softmax attention kernel.
+    fn attn_compile_config(&self) -> (AttnSubgroupMode, CompileFlags) {
+        let sg_mode = if self.is_sg32_exact() {
+            AttnSubgroupMode::FixedWave32
+        } else if self.is_sg64_exact() {
+            AttnSubgroupMode::FixedWave64
+        } else if self.use_norm_subgroups() {
+            AttnSubgroupMode::DynamicSubgroup
+        } else {
+            AttnSubgroupMode::PortableFallback
+        };
+        let attn_flags = CompileFlags {
+            spirv_1_6: self.ctx.caps.spirv_1_6_supported,
+            subgroups: sg_mode != AttnSubgroupMode::PortableFallback,
+            ..Default::default()
+        };
+        (sg_mode, attn_flags)
     }
 
     /// Opens the single reusable `VkCommandBuffer` for recording a full forward pass
@@ -1334,7 +1400,9 @@ pub fn push_words(words: &[u32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::quant::types::{QuantType, dequantize_row_cpu, f32_to_f16_bits, quantize_row_cpu};
+    use crate::kernels::quant::types::{
+        QuantType, bf16_bits_to_f32, dequantize_row_cpu, f32_to_bf16_bits, f32_to_f16_bits, quantize_row_cpu,
+    };
 
     fn cpu_f16_to_f32(bits: u16) -> f32 {
         let sign = ((bits & 0x8000) as u32) << 16;
@@ -1723,7 +1791,7 @@ mod tests {
             assert!((got_rms_v4[i] - ref_norm[i]).abs() < 1e-5, "rms_norm_vec4 idx {i}");
         }
 
-        // Test single-pass F16 KV and F32 KV GQA Attention parity (H_q=4, H_kv=2, D_h=64, seq=3)
+        // Test single-pass F16, BF16, and F32 KV GQA Attention parity (H_q=4, H_kv=2, D_h=64, seq=3)
         let h_q = 4usize;
         let h_kv = 2usize;
         let head_dim = 64usize;
@@ -1737,9 +1805,12 @@ mod tests {
             .map(|i| ((i * 5 % 23) as f32 - 11.0) * 0.06)
             .collect();
 
-        // CPU references at last token (m=1, kv_end=3) for both F16 KV and F32 KV
+        // CPU references at last token (m=1, kv_end=3) for F16, BF16, and F32 KV
         let scale = 1.0f32 / (head_dim as f32).sqrt();
-        let compute_attn_ref = |round_f16: bool| -> Vec<f32> {
+        let round_f16 = |x: f32| cpu_f16_to_f32(f32_to_f16_bits(x));
+        let round_bf16 = |x: f32| bf16_bits_to_f32(f32_to_bf16_bits(x));
+        let round_none = |x: f32| x;
+        let compute_attn_ref = |round: &dyn Fn(f32) -> f32| -> Vec<f32> {
             let mut out = vec![0.0f32; h_q * head_dim];
             for qh in 0..h_q {
                 let kvh = qh / (h_q / h_kv);
@@ -1747,12 +1818,7 @@ mod tests {
                 for t in 0..seq {
                     let mut dot = 0.0f32;
                     for d_i in 0..head_dim {
-                        let raw_k = k_in[(t * h_kv + kvh) * head_dim + d_i];
-                        let kf = if round_f16 {
-                            cpu_f16_to_f32(f32_to_f16_bits(raw_k))
-                        } else {
-                            raw_k
-                        };
+                        let kf = round(k_in[(t * h_kv + kvh) * head_dim + d_i]);
                         dot += q[qh * head_dim + d_i] * kf;
                     }
                     scores[t] = dot * scale;
@@ -1763,12 +1829,7 @@ mod tests {
                 for d_i in 0..head_dim {
                     let mut acc = 0.0f32;
                     for t in 0..seq {
-                        let raw_v = v_in[(t * h_kv + kvh) * head_dim + d_i];
-                        let vf = if round_f16 {
-                            cpu_f16_to_f32(f32_to_f16_bits(raw_v))
-                        } else {
-                            raw_v
-                        };
+                        let vf = round(v_in[(t * h_kv + kvh) * head_dim + d_i]);
                         acc += (exps[t] / sum_e) * vf;
                     }
                     out[qh * head_dim + d_i] = acc;
@@ -1776,8 +1837,10 @@ mod tests {
             }
             out
         };
-        let cpu_ref_f16 = compute_attn_ref(true);
-        let cpu_ref_f32 = compute_attn_ref(false);
+        let cpu_ref_f16 = compute_attn_ref(&round_f16);
+        let cpu_ref_bf16 = compute_attn_ref(&round_bf16);
+        let cpu_ref_f32 = compute_attn_ref(&round_none);
+        dev.precompile_bf16_kv_pipelines().unwrap();
 
         let b_q = dev.alloc_device((h_q * head_dim * 4) as u64).unwrap();
         let b_kin = dev.alloc_device((seq * h_kv * head_dim * 4) as u64).unwrap();
@@ -1785,6 +1848,8 @@ mod tests {
         let kv_u32_elems = h_kv * max_seq * (head_dim / 2);
         let b_kc_f16 = dev.alloc_device((kv_u32_elems * 4) as u64).unwrap();
         let b_vc_f16 = dev.alloc_device((kv_u32_elems * 4) as u64).unwrap();
+        let b_kc_bf16 = dev.alloc_device((kv_u32_elems * 4) as u64).unwrap();
+        let b_vc_bf16 = dev.alloc_device((kv_u32_elems * 4) as u64).unwrap();
         let kv_f32_elems = h_kv * max_seq * head_dim;
         let b_kc_f32 = dev.alloc_device((kv_f32_elems * 4) as u64).unwrap();
         let b_vc_f32 = dev.alloc_device((kv_f32_elems * 4) as u64).unwrap();
@@ -1795,22 +1860,26 @@ mod tests {
 
         let s_kv16 = dev.alloc_descriptor_set(&[&b_kin, &b_vin, &b_kc_f16, &b_vc_f16]).unwrap();
         let s_attn16 = dev.alloc_descriptor_set(&[&b_q, &b_kc_f16, &b_vc_f16, &b_aout]).unwrap();
+        let s_kvbf16 = dev.alloc_descriptor_set(&[&b_kin, &b_vin, &b_kc_bf16, &b_vc_bf16]).unwrap();
+        let s_attnbf16 = dev.alloc_descriptor_set(&[&b_q, &b_kc_bf16, &b_vc_bf16, &b_aout]).unwrap();
         let s_kv32 = dev.alloc_descriptor_set(&[&b_kin, &b_vin, &b_kc_f32, &b_vc_f32]).unwrap();
         let s_attn32 = dev.alloc_descriptor_set(&[&b_q, &b_kc_f32, &b_vc_f32, &b_aout]).unwrap();
 
         dev.begin_batch(false).unwrap();
         let pairs = seq * h_kv * (head_dim / 2);
-        dev.dispatch(
-            pipe_names::KV_APPEND_F16,
-            s_kv16,
-            &push_words(&[seq as u32, h_kv as u32, head_dim as u32, max_seq as u32, 0]),
-            pairs.div_ceil(256) as u32,
-            1,
-            1,
-            ProfileStage::RopeKv,
-            false,
-        )
-        .unwrap();
+        for (pipe, set) in [(pipe_names::KV_APPEND_F16, s_kv16), (pipe_names::KV_APPEND_BF16, s_kvbf16)] {
+            dev.dispatch(
+                pipe,
+                set,
+                &push_words(&[seq as u32, h_kv as u32, head_dim as u32, max_seq as u32, 0]),
+                pairs.div_ceil(256) as u32,
+                1,
+                1,
+                ProfileStage::RopeKv,
+                false,
+            )
+            .unwrap();
+        }
         dev.dispatch(
             pipe_names::KV_APPEND_F32,
             s_kv32,
@@ -1838,6 +1907,10 @@ mod tests {
         for (pipe, set, cpu_ref, tol) in [
             (pipe_names::ATTN_F16, s_attn16, &cpu_ref_f16, 2e-3f32),
             (pipe_names::DECODE_ATTN_F16, s_attn16, &cpu_ref_f16, 2e-3f32),
+            (pipe_names::ATTN_BF16, s_attnbf16, &cpu_ref_bf16, 2e-3f32),
+            (pipe_names::ATTN_BF16_128, s_attnbf16, &cpu_ref_bf16, 2e-3f32),
+            (pipe_names::DECODE_ATTN_BF16, s_attnbf16, &cpu_ref_bf16, 2e-3f32),
+            (pipe_names::DECODE_ATTN_BF16_128, s_attnbf16, &cpu_ref_bf16, 2e-3f32),
             (pipe_names::ATTN_F32, s_attn32, &cpu_ref_f32, 1e-4f32),
             (pipe_names::DECODE_ATTN_F32, s_attn32, &cpu_ref_f32, 1e-4f32),
         ] {

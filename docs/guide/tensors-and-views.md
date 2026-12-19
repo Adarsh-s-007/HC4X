@@ -11,8 +11,9 @@
 | **`i32`** | `0` | `4` | Elementwise arithmetic (`add`/`sub`/`mul`/`div`), `maximum`/`minimum`, compares, `where`, embedding indices, argmax/argmin outputs, `f32 <-> i32` cast. |
 | **`f32`** | `1` | `4` | Full elementwise, trig, exp/log, `FusedExpr`, GEMM/GEMV/batched GEMM, NN ops (`norm`, `softmax`, `rope`, `kv_cache`, `gqa_decode_attn`), reductions. |
 | **`f16`** | `2` | `2` | Packed IEEE-754 half storage (`pack2x16float` / `unpack2x16float` in WGSL 1.0); mixed `f32 @ f16 -> f32` GEMM/GEMV (`dispatch_matmul_f32_f16`), F16 embedding lookup (`dispatch_embedding`), `f32 <-> f16` casts. Works even when `shader_f16=false`. |
+| **`bf16`** | `3` | `2` | Packed bfloat16 storage with round-to-nearest-even `f32 <-> bf16` casts; supported by LLM weight loading and packed F16/BF16 KV-cache append, unpack, fused decode attention, and FlashPrefill paths. |
 
-`DType::F16` tensors do **not** run general strided `contiguous()` copies (`Tensor::contiguous()` rejects `F16`).
+`DType::F16` and `DType::BF16` tensors do **not** run general strided `contiguous()` copies (`Tensor::contiguous()` rejects packed 16-bit views).
 
 ---
 

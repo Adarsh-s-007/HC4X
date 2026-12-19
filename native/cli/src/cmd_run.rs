@@ -62,6 +62,7 @@ fn print_stats_stderr(stats: &GenerationStats, distributed: bool) {
     let vram_mib = stats.live_vram_bytes / (1024 * 1024);
     let kv_tag = match stats.kv_dtype {
         DType::F16 => "f16",
+        DType::BF16 => "bf16",
         DType::F32 => "f32",
         DType::I32 => "i32",
     };

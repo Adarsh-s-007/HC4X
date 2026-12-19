@@ -18,7 +18,7 @@ All compute kernels, tiered memory management (`VRAM -> Host RAM -> Disk`), Vulk
                                               |
                     +-------------------------v-------------------------+
                     |    native/ffi/  (hc4x-ffi -> libhc4j / hc4j.dll)  |
-                    |  native/include/hc4x.h (116 exports, 13 structs)  |
+                    |  native/include/hc4x.h (119 exports, 13 structs)  |
                     |  Every symbol wrapped in ffi_guard (zero panics)  |
                     +------------+------------------------+-------------+
                                  |                        |
@@ -85,19 +85,19 @@ int32_t len = hc4j_last_error(diag, sizeof(diag)); // thread-local UTF-8, NUL-te
 ```
 Passing `(NULL, 0)` queries the full UTF-8 byte length without copying. `hc4j_last_error` uses `ffi_guard_preserve_error`, so querying it never overwrites the stored diagnostic.
 
-### 3.2 Symbol Groups (116 Total Exports)
+### 3.2 Symbol Groups (119 Total Exports)
 
 1. **Engine & Error Diagnostics (`engine_abi.rs` — 7):**
    `hc4j_init_gpu`, `hc4j_batch_begin`, `hc4j_batch_end`, `hc4j_synchronize`, `hc4j_engine_stats`, `hc4j_adapter_info`, `hc4j_last_error`
 2. **Tiered Tensor Memory Management (`memory_abi.rs` — 12):**
    `hc4j_gpu_alloc`, `hc4j_gpu_alloc_uninit`, `hc4j_gpu_alloc_bytes`, `hc4j_gpu_write_bytes`, `hc4j_gpu_download_bytes`, `hc4j_gpu_write`, `hc4j_gpu_free`, `hc4j_gpu_download`, `hc4j_mem_configure`, `hc4j_mem_stats`, `hc4j_mem_residency`, `hc4j_mem_evict`
-3. **Math, Elementwise, Compare, Selection & Casts (`math_abi.rs` — 43):**
+3. **Math, Elementwise, Compare, Selection & Casts (`math_abi.rs` — 46):**
    - Binary (`add`, `sub`, `mul`, `div`) × 2 (`dispatch_<op>` typed + `dispatch_<op>_f32` aliases) = 8
    - Trig (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`) = 12
    - Exp/Log (`exp`, `ln`, `log2`, `log10`, `sqrt`) = 5
    - Unary math & clamp (`abs`, `neg`, `rsqrt`, `floor`, `ceil`, `round`, `sign`, `clamp_f32`, `unary_i32`) = 9
    - Multi-operand & selection (`pow_f32`, `maximum`, `minimum`, `compare`, `where`) = 5
-   - Casts & strided copy (`cast`, `cast_f32_to_f16`, `cast_f16_to_f32`, `copy_strided`) = 4
+   - Casts & copies (`cast`, `cast_f32_to_f16`, `cast_f16_to_f32`, `cast_f32_to_bf16`, `cast_bf16_to_f32`, `copy_strided`, `copy_packed`) = 7
 4. **Linear Algebra (`linalg_abi.rs` — 6):**
    `dispatch_matmul_f32`, `dispatch_matmul_f32_ex`, `dispatch_batched_matmul_f32`, `dispatch_matmul_f32_f16`, `dispatch_transpose_f32`, `hc4j_matmul_plan`
 5. **Neural Networks, Reductions & Fusion (`nn_abi.rs` — 18):**

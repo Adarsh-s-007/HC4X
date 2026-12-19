@@ -1,6 +1,6 @@
 # C99 ABI Reference (`native/include/hc4x.h`)
 
-Canonical ABI contract implemented in `native/ffi/src/*.rs` (`hc4j.dll` / `libhc4j.so` / `libhc4j.dylib`) exporting **116** `extern "C"` panic-guarded symbols and **13** naturally aligned `#[repr(C)]` structs.
+Canonical ABI contract implemented in `native/ffi/src/*.rs` (`hc4j.dll` / `libhc4j.so` / `libhc4j.dylib`) exporting **119** `extern "C"` panic-guarded symbols and **13** naturally aligned `#[repr(C)]` structs.
 
 ---
 
@@ -44,16 +44,16 @@ Float parameters cross as raw IEEE-754 `uint32_t` bit patterns (`alpha_bits`, `e
 
 ---
 
-## 3. All 116 Exported C Functions
+## 3. All 119 Exported C Functions
 
 | Group (`native/ffi/src/`) | Count | Symbols |
 | :--- | :---: | :--- |
 | **1. Engine (`engine_abi.rs`)** | **7** | `hc4j_init_gpu`, `hc4j_batch_begin`, `hc4j_batch_end`, `hc4j_synchronize`, `hc4j_engine_stats`, `hc4j_adapter_info`, `hc4j_last_error` |
 | **2. Memory (`memory_abi.rs`)** | **12** | `hc4j_gpu_alloc`, `hc4j_gpu_alloc_uninit`, `hc4j_gpu_alloc_bytes`, `hc4j_gpu_write_bytes`, `hc4j_gpu_download_bytes`, `hc4j_gpu_write`, `hc4j_gpu_free`, `hc4j_gpu_download`, `hc4j_mem_configure`, `hc4j_mem_stats`, `hc4j_mem_residency`, `hc4j_mem_evict` |
-| **3. Math (`math_abi.rs`)** | **43** | Typed binary (`dispatch_{add,sub,mul,div}` + `_f32` aliases = 8), 12 trig (`dispatch_{sin,cos,tan,asin,acos,atan,sinh,cosh,tanh,asinh,acosh,atanh}_f32`), 5 exp/log (`dispatch_{exp,ln,log2,log10,sqrt}_f32`), 9 unary/clamp (`dispatch_{abs,neg,rsqrt,floor,ceil,round,sign,clamp}_f32`, `dispatch_unary_i32`), 5 multi/compare (`dispatch_pow_f32`, `dispatch_maximum`, `dispatch_minimum`, `dispatch_compare`, `dispatch_where`), 4 casts/copy (`dispatch_cast`, `dispatch_cast_f32_to_f16`, `dispatch_cast_f16_to_f32`, `dispatch_copy_strided`) |
+| **3. Math (`math_abi.rs`)** | **46** | Typed binary (`dispatch_{add,sub,mul,div}` + `_f32` aliases = 8), 12 trig (`dispatch_{sin,cos,tan,asin,acos,atan,sinh,cosh,tanh,asinh,acosh,atanh}_f32`), 5 exp/log (`dispatch_{exp,ln,log2,log10,sqrt}_f32`), 9 unary/clamp (`dispatch_{abs,neg,rsqrt,floor,ceil,round,sign,clamp}_f32`, `dispatch_unary_i32`), 5 multi/compare (`dispatch_pow_f32`, `dispatch_maximum`, `dispatch_minimum`, `dispatch_compare`, `dispatch_where`), 7 casts/copies (`dispatch_cast`, `dispatch_cast_f32_to_f16`, `dispatch_cast_f16_to_f32`, `dispatch_cast_f32_to_bf16`, `dispatch_cast_bf16_to_f32`, `dispatch_copy_strided`, `dispatch_copy_packed`) |
 | **4. Linalg (`linalg_abi.rs`)** | **6** | `dispatch_matmul_f32`, `dispatch_matmul_f32_ex`, `dispatch_batched_matmul_f32`, `dispatch_matmul_f32_f16`, `dispatch_transpose_f32`, `hc4j_matmul_plan` |
 | **5. NN, Reduce & Fusion (`nn_abi.rs`)** | **18** | `dispatch_activation_f32`, `dispatch_softmax_rows_f32`, `dispatch_layernorm_rows_f32`, `dispatch_rmsnorm_rows_f32`, `dispatch_cross_entropy_rows`, `dispatch_add_row_bias_f32`, `dispatch_kv_cache_append_f32`, `dispatch_gqa_decode_attn_f32`, `dispatch_embedding`, `dispatch_rope_f32`, `dispatch_reduce_f32`, `dispatch_reduce_square_f32`, `dispatch_reduce_diff2_f32`, `dispatch_reduce_rows_f32`, `dispatch_argmax_rows`, `dispatch_reduce_axis_f32`, `dispatch_argmax_axis`, `hc4j_fused_dispatch` |
 | **6. Collectives & CPU (`collective_abi.rs`)** | **25** | 21 collectives (`hc4j_collective_{create,destroy,ranks,link_count,link,device_name,backend_name,alloc,free,write,read,allreduce_sum,allreduce_sum_subset,gemm_bias_act,split_kv_attn,device_profile,ring_order,island_count,island,merge_split_kv_f32,elem_mul}`) + 4 CPU AVX2 kernels (`hc4j_cpu_{gemm_f32,gemm_f32_f16,mlp_slice_f32,split_kv_attn_f32}`) |
 | **7. Optimizer (`optimizer_abi.rs`)** | **2** | `hc4j_optimizer_plan_work`, `hc4j_optimizer_plan_roles` |
 | **8. Quantization (`quant_abi.rs`)** | **3** | `dispatch_dequantize_f32`, `dispatch_matmul_f32_quant`, `dispatch_embedding_quant` |
-| **Total** | **116** | Verified 1-to-1 against [`native/include/hc4x.h`](../../native/include/hc4x.h) |
+| **Total** | **119** | Verified 1-to-1 against [`native/include/hc4x.h`](../../native/include/hc4x.h) |

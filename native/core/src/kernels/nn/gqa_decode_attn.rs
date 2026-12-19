@@ -181,10 +181,17 @@ fn f16_bits_to_f32(bits: u32) -> f32 {
     return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
 }
 
+fn packed16_bits_to_f32(bits: u32) -> f32 {
+    if (p.params1.z != 0u) {
+        return bitcast<f32>((bits & 0xFFFFu) << 16u);
+    }
+    return f16_bits_to_f32(bits);
+}
+
 fn read_v_f16(v_pair_base: u32, d: u32) -> f32 {
     let packed = V_CACHE[v_pair_base + (d >> 1u)];
     let bits = select(packed & 0xFFFFu, packed >> 16u, (d & 1u) != 0u);
-    return f16_bits_to_f32(bits);
+    return packed16_bits_to_f32(bits);
 }
 
 @compute @workgroup_size(256)
@@ -228,15 +235,15 @@ fn main(
             if (head_dim <= 256u) {
                 for (var p_idx = 0u; p_idx < half_dim; p_idx = p_idx + 1u) {
                     let packed = K_CACHE[k_pair_base + p_idx];
-                    let k0 = f16_bits_to_f32(packed & 0xFFFFu);
-                    let k1 = f16_bits_to_f32(packed >> 16u);
+                    let k0 = packed16_bits_to_f32(packed & 0xFFFFu);
+                    let k1 = packed16_bits_to_f32(packed >> 16u);
                     dot_val = fma(sq[2u * p_idx], k0, fma(sq[2u * p_idx + 1u], k1, dot_val));
                 }
             } else {
                 for (var p_idx = 0u; p_idx < half_dim; p_idx = p_idx + 1u) {
                     let packed = K_CACHE[k_pair_base + p_idx];
-                    let k0 = f16_bits_to_f32(packed & 0xFFFFu);
-                    let k1 = f16_bits_to_f32(packed >> 16u);
+                    let k0 = packed16_bits_to_f32(packed & 0xFFFFu);
+                    let k1 = packed16_bits_to_f32(packed >> 16u);
                     let q0 = Q[q_base + 2u * p_idx];
                     let q1 = Q[q_base + 2u * p_idx + 1u];
                     dot_val = fma(q0, k0, fma(q1, k1, dot_val));
@@ -283,7 +290,7 @@ fn main(
                 for (var j = 0u; j < count; j = j + 1u) {
                     let packed = V_CACHE[v_pair_base];
                     let bits = select(packed & 0xFFFFu, packed >> 16u, odd);
-                    acc_v = fma(weights[j], f16_bits_to_f32(bits), acc_v);
+                    acc_v = fma(weights[j], packed16_bits_to_f32(bits), acc_v);
                     v_pair_base = v_pair_base + half_dim;
                 }
             }
@@ -339,6 +346,7 @@ pub fn run_gqa_decode_attn_f32(
         head_dim,
         scale_bits,
         4,
+        false,
         "gqa_decode_attn_f32",
         GQA_DECODE_ATTN_F32_WGSL,
     )
@@ -375,6 +383,43 @@ pub fn run_gqa_decode_attn_f16_kv(
         head_dim,
         scale_bits,
         2,
+        false,
+        "gqa_decode_attn_f16_kv",
+        GQA_DECODE_ATTN_F16_KV_WGSL,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_gqa_decode_attn_bf16_kv(
+    id_q: TensorId,
+    id_k_cache: TensorId,
+    id_v_cache: TensorId,
+    id_out: TensorId,
+    num_heads: u32,
+    num_kv_heads: u32,
+    max_seq_len: u32,
+    total_len: u32,
+    head_dim: u32,
+    scale_bits: u32,
+) -> Hc4jResult<()> {
+    if !head_dim.is_multiple_of(2) {
+        return Err(Hc4jError::InvalidParam(
+            "gqa_decode_attn_bf16_kv requires head_dim to be even",
+        ));
+    }
+    run_gqa_decode_attn_impl(
+        id_q,
+        id_k_cache,
+        id_v_cache,
+        id_out,
+        num_heads,
+        num_kv_heads,
+        max_seq_len,
+        total_len,
+        head_dim,
+        scale_bits,
+        2,
+        true,
         "gqa_decode_attn_f16_kv",
         GQA_DECODE_ATTN_F16_KV_WGSL,
     )
@@ -393,6 +438,7 @@ fn run_gqa_decode_attn_impl(
     head_dim: u32,
     scale_bits: u32,
     kv_elem_bytes: u64,
+    is_bf16: bool,
     pipeline_name: &str,
     wgsl: &str,
 ) -> Hc4jResult<()> {
@@ -464,7 +510,7 @@ fn run_gqa_decode_attn_impl(
     let pipeline = engine.get_or_compile(pipeline_name, "main", wgsl)?;
     let params = GqaDecodeParams {
         params0: [num_heads, num_kv_heads, max_seq_len, total_len],
-        params1: [head_dim, scale_bits, 0, 0],
+        params1: [head_dim, scale_bits, u32::from(is_bf16), 0],
     };
 
     let active_kv_bytes = u64::from(num_kv_heads) * u64::from(total_len) * u64::from(head_dim) * kv_elem_bytes;

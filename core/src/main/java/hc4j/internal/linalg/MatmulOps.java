@@ -71,6 +71,12 @@ public final class MatmulOps {
         access.ensureOpen(b);
         access.ensureOpen(res);
 
+        if (b.getDType() == DType.bf16) {
+            try (Tensor bF32 = b.cast(DType.f32)) {
+                return matmul(a, bF32, res, transposeA, transposeB);
+            }
+        }
+
         ValidUtil.requireOperandF32("matmul", a.getDType());
         if (b.getDType() != DType.f32 && b.getDType() != DType.f16) {
             throw new IllegalArgumentException("Right operand must be f32 or f16, got " + b.getDType());

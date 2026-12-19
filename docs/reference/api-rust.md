@@ -21,7 +21,7 @@ Safe Rust crates in [`native/`](../../native/): `hc4rs` (core GPU engine, memory
 ## 2. Linear Algebra, NN & GGUF (`hc4rs`)
 
 - **`Linalg`:** `matmul`, `matmul_transposed_b`, `matmul_ex`, `matmul_batched`, `transpose`, `matmul_quantized`.
-- **`Nn`:** `rms_norm`, `layer_norm`, `softmax`, `log_softmax`, `relu`, `gelu`, `silu`, `sigmoid`, `tanh`, `embedding`, `embedding_quantized`, `rope`, `rope_with_mode`, `rope_in_place_with_mode`, `linear_transposed`, `kv_cache_append`, `fused_gqa_decode_attn`, `argmax_rows`, `add_row_bias`.
+- **`Nn`:** `rms_norm`, `layer_norm`, `softmax`, `log_softmax`, `relu`, `gelu`, `silu`, `sigmoid`, `tanh`, `embedding`, `embedding_quantized`, `rope`, `rope_with_mode`, `rope_in_place_with_mode`, `linear_transposed`, `kv_cache_append`, `kv_cache_append_f16`, `kv_cache_append_bf16`, `kv_cache_unpack_f16`, `kv_cache_unpack_bf16`, `fused_gqa_decode_attn`, `fused_gqa_decode_attn_f16_kv`, `fused_gqa_decode_attn_bf16_kv`, `flash_prefill_attn`, `argmax_rows`, `add_row_bias`.
 - **GGUF (`hc4rs::io::gguf`):** `GgufFile`, `GgufTensorInfo`, `GgufValue`, `GgmlType`, `GgufWriter`.
 - **Submodules (`hc4rs::kernels::*`):** Direct kernel dispatchers for trig, exp/log, unary, compare/`where`, cast, fusion, and reductions (`reduce`, `reduce_rows`, `reduce_axis`).
 
@@ -38,7 +38,7 @@ Safe Rust crates in [`native/`](../../native/): `hc4rs` (core GPU engine, memory
 ## 4. Native LLM Runtime (`hc4x-llm`)
 
 Exports from `native/llm/src/lib.rs`:
-- **`LlmBackend` & `UnifiedLlmRunner`:** `LlmBackend::{Auto, VulkanFast, Wgpu}` (`LlmBackend::from_env()`), `UnifiedLlmRunner::load_with_dtype(path, target_dtype, max_seq_len, kv_dtype, requested, distributed_ranks)` — automatically selects bare-metal `VulkanFastRunner` on supported Linux/Windows Vulkan hosts (with `F16` KV-cache, `dp4a`, and `VK_KHR_cooperative_matrix`), falling back gracefully to portable `LlmRunner` (`wgpu`) for `--distributed`, macOS Metal, or DX12. Supports `warmup`, `generate_stream`, `reset_kv_cache`, `live_vram_bytes`, `config`, and `max_seq_len`.
+- **`LlmBackend` & `UnifiedLlmRunner`:** `LlmBackend::{Auto, VulkanFast, Wgpu}` (`LlmBackend::from_env()`), `UnifiedLlmRunner::load_with_dtype(path, target_dtype, max_seq_len, kv_dtype, requested, distributed_ranks)` — automatically selects bare-metal `VulkanFastRunner` on supported Linux/Windows Vulkan hosts (with packed `F16`/`BF16` KV caches, `dp4a`, and `VK_KHR_cooperative_matrix`), falling back gracefully to portable `LlmRunner` (`wgpu`) for `--distributed`, macOS Metal, or DX12. Supports `warmup`, `generate_stream`, `reset_kv_cache`, `live_vram_bytes`, `config`, and `max_seq_len`.
 - **`VulkanFastRunner` (`vulkan_runner.rs`, Linux/Windows):** `load_with_dtype`, `prefill_last`, `decode_step`, `generate_stream`, `reset_kv_cache`, `kv_dtype`, `kv_cache_bytes`, `live_vram_bytes`, `last_profiler`, `backend_label`.
 - **`Model::load(path)` / `Model::load_with_dtype(path, dtype)`:** Auto-detects `.gguf`, `.safetensors`, `*.safetensors.index.json`, or HF model directory; consumes config, weights, tokenizer, and chat template. Call `model.into_runner(max_seq_len)` or `into_runner_with_kv_dtype(max_seq_len, kv_dtype)` to obtain `(LlmRunner, Tokenizer, ChatTemplate)`.
 - **`ModelArch` (`config.rs`):** `Llama`, `Qwen2`, `Qwen3`, `Mistral`, `Gemma` (covers `gemma`, `gemma2`, `gemma3[_text]`, `gemma4[_text]`).

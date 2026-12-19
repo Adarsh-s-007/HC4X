@@ -208,10 +208,17 @@ fn f16_bits_to_f32(bits: u32) -> f32 {
     return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
 }
 
+fn packed16_bits_to_f32(bits: u32) -> f32 {
+    if (p.params2.z != 0u) {
+        return bitcast<f32>((bits & 0xFFFFu) << 16u);
+    }
+    return f16_bits_to_f32(bits);
+}
+
 fn read_v_f16(v_pair_base: u32, d: u32) -> f32 {
     let packed = V_CACHE[v_pair_base + (d >> 1u)];
     let bits = select(packed & 0xFFFFu, packed >> 16u, (d & 1u) != 0u);
-    return f16_bits_to_f32(bits);
+    return packed16_bits_to_f32(bits);
 }
 
 @compute @workgroup_size(256)
@@ -275,15 +282,15 @@ fn main(
             if (head_dim <= 256u) {
                 for (var p_idx = 0u; p_idx < half_dim; p_idx = p_idx + 1u) {
                     let packed = K_CACHE[k_pair_base + p_idx];
-                    let k0 = f16_bits_to_f32(packed & 0xFFFFu);
-                    let k1 = f16_bits_to_f32(packed >> 16u);
+                    let k0 = packed16_bits_to_f32(packed & 0xFFFFu);
+                    let k1 = packed16_bits_to_f32(packed >> 16u);
                     dot_val = fma(sq[2u * p_idx], k0, fma(sq[2u * p_idx + 1u], k1, dot_val));
                 }
             } else {
                 for (var p_idx = 0u; p_idx < half_dim; p_idx = p_idx + 1u) {
                     let packed = K_CACHE[k_pair_base + p_idx];
-                    let k0 = f16_bits_to_f32(packed & 0xFFFFu);
-                    let k1 = f16_bits_to_f32(packed >> 16u);
+                    let k0 = packed16_bits_to_f32(packed & 0xFFFFu);
+                    let k1 = packed16_bits_to_f32(packed >> 16u);
                     let q0 = Q[q_base + 2u * p_idx];
                     let q1 = Q[q_base + 2u * p_idx + 1u];
                     dot_val = fma(q0, k0, fma(q1, k1, dot_val));
@@ -333,7 +340,7 @@ fn main(
                 for (var j = 0u; j < count; j = j + 1u) {
                     let packed = V_CACHE[v_pair_base];
                     let bits = select(packed & 0xFFFFu, packed >> 16u, odd);
-                    acc_v = fma(weights[j], f16_bits_to_f32(bits), acc_v);
+                    acc_v = fma(weights[j], packed16_bits_to_f32(bits), acc_v);
                     v_pair_base = v_pair_base + half_dim;
                 }
             }
@@ -382,6 +389,7 @@ pub fn run_flash_prefill_attn(
     sliding_window: u32,
     softcap: f32,
     kv_is_f16: bool,
+    kv_is_bf16: bool,
 ) -> Hc4jResult<()> {
     if seq_len == 0 || total_len == 0 || max_seq_len == 0 || num_heads == 0 || num_kv_heads == 0 || head_dim == 0 {
         return Err(Hc4jError::InvalidParam(
@@ -398,9 +406,9 @@ pub fn run_flash_prefill_attn(
             "flash_prefill_attn total_len exceeds max_seq_len",
         ));
     }
-    if kv_is_f16 && !head_dim.is_multiple_of(2) {
+    if (kv_is_f16 || kv_is_bf16) && !head_dim.is_multiple_of(2) {
         return Err(Hc4jError::InvalidParam(
-            "flash_prefill_attn with F16 KV cache requires even head_dim",
+            "flash_prefill_attn with packed KV cache requires even head_dim",
         ));
     }
     if !scale.is_finite() || !softcap.is_finite() || softcap < 0.0 {
@@ -414,7 +422,8 @@ pub fn run_flash_prefill_attn(
         ));
     }
 
-    let kv_elem_bytes: u64 = if kv_is_f16 { 2 } else { 4 };
+    let kv_is_packed = kv_is_f16 || kv_is_bf16;
+    let kv_elem_bytes: u64 = if kv_is_packed { 2 } else { 4 };
     let q_elems = u64::from(seq_len)
         .checked_mul(u64::from(num_heads))
         .and_then(|v| v.checked_mul(u64::from(head_dim)))
@@ -459,7 +468,7 @@ pub fn run_flash_prefill_attn(
         .checked_mul(num_heads)
         .ok_or(Hc4jError::InvalidParam("flash_prefill_attn seq_len * num_heads overflows"))?;
     let (gx, gy) = grid_2d(total_wg, engine.limits.max_compute_workgroups_per_dimension);
-    let (pipeline_name, wgsl) = if kv_is_f16 {
+    let (pipeline_name, wgsl) = if kv_is_packed {
         ("flash_prefill_attn_f16_kv", FLASH_PREFILL_ATTN_F16_KV_WGSL)
     } else {
         ("flash_prefill_attn_f32", FLASH_PREFILL_ATTN_F32_WGSL)
@@ -468,7 +477,7 @@ pub fn run_flash_prefill_attn(
     let params = FlashPrefillParams {
         params0: [seq_len, total_len, pos_offset, max_seq_len],
         params1: [num_heads, num_kv_heads, head_dim, scale.to_bits()],
-        params2: [sliding_window, softcap.to_bits(), 0, 0],
+        params2: [sliding_window, softcap.to_bits(), u32::from(kv_is_bf16), 0],
     };
 
     let active_kv_bytes = u64::from(num_kv_heads) * u64::from(total_len) * u64::from(head_dim) * kv_elem_bytes;

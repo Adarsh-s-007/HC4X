@@ -260,3 +260,14 @@ pub fn run_copy_strided(
     run_strided(&pipeline, &[src, out], bytemuck::bytes_of(&dims), len as u64)
 }
 
+/// Copies contiguous packed 16-bit elements without changing their bit patterns.
+pub fn run_copy_packed(src: TensorId, out: TensorId, len: u64) -> Hc4jResult<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let words = u32::try_from(len.div_ceil(2)).map_err(|_| Hc4jError::InvalidParam("len exceeds u32"))?;
+    let dims = [words, 0, 0, 0];
+    let pipeline = crate::engine::get_engine()?.get_or_compile("copy_packed", "main", COPY_PACKED_WGSL)?;
+    run_strided(&pipeline, &[src, out], bytemuck::bytes_of(&dims), words as u64)
+}
+

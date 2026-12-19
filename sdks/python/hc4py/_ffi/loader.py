@@ -80,7 +80,7 @@ def _candidate_paths() -> list[Path]:
 
 
 def get_library() -> ctypes.CDLL:
-    """Loads and caches the ``hc4x-ffi`` shared library with all 116 FFI prototypes bound."""
+    """Loads and caches the ``hc4x-ffi`` shared library with all 119 FFI prototypes bound."""
     global _LOADED_LIB, _LOADED_PATH
     if _LOADED_LIB is not None:
         return _LOADED_LIB

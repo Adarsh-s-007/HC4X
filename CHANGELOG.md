@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [Unreleased]
+
+### Added
+- `DType::BF16` packed bfloat16 tensors across `hc4rs`, the C ABI (`HC4J_DTYPE_BF16`, `dispatch_cast_f32_to_bf16`, `dispatch_cast_bf16_to_f32`, `dispatch_copy_packed`), `hc4j` (`DType.bf16`, `Tensor.fromBFloatBits`, `toBFloatBitsArray`), and `hc4py` bindings, with round-to-nearest-even `f32 -> bf16` casts.
+- BF16 model weights (`--dtype bf16`) for HF safetensors and BF16 GGUF tensors on the `wgpu` `LlmRunner`.
+- Packed BF16 KV caches (`--kv-dtype bf16`) on both `LlmRunner` and `VulkanFastRunner`, including the fused RoPE+KV append, FlashPrefill, decode attention, and pre-recorded decode-graph (`*_dyn`) pipelines.
+
+---
+
 ## [0.1.0] — Unreleased
 
 First unified release of the `hc4x` heterogeneous GPU compute, bare-metal Vulkan LLM engine, Vulkan P2P collective, exact scheduling, and multi-language SDK ecosystem.

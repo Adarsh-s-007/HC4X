@@ -1,7 +1,7 @@
 # Copyright 2026 Abhinav Chinnala (chinnala.abhinav5@gmail.com)
 # SPDX-License-Identifier: Apache-2.0
 
-"""Explicit ctypes argtypes/restype bindings for all 116 C-ABI functions in ``native/include/hc4x.h``."""
+"""Explicit ctypes argtypes/restype bindings for all 119 C-ABI functions in ``native/include/hc4x.h``."""
 
 from __future__ import annotations
 
@@ -97,7 +97,10 @@ def bind_all(lib: ctypes.CDLL) -> None:
         ("dispatch_cast", [u64, u64, u64, u32, u32], i32),
         ("dispatch_cast_f32_to_f16", [u64, u64, u64], i32),
         ("dispatch_cast_f16_to_f32", [u64, u64, u64], i32),
+        ("dispatch_cast_f32_to_bf16", [u64, u64, u64], i32),
+        ("dispatch_cast_bf16_to_f32", [u64, u64, u64], i32),
         ("dispatch_copy_strided", [u64, u64, u64, u32, voidp, voidp, usz], i32),
+        ("dispatch_copy_packed", [u64, u64, u64], i32),
         # 7. Linear Algebra (6 symbols)
         ("dispatch_matmul_f32", [u64, u64, u64, u32, u32, u32], i32),
         ("dispatch_matmul_f32_ex", [u64, u64, u64, u32, u32, u32, u32], i32),

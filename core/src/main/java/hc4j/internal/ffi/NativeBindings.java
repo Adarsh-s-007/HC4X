@@ -76,6 +76,8 @@ public final class NativeBindings {
         static final FunctionDescriptor COPY_STRIDED_DESC = FunctionDescriptor.of(
                 JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG);
         static final MethodHandle DISPATCH_COPY_STRIDED = bind("dispatch_copy_strided", COPY_STRIDED_DESC);
+        static final MethodHandle DISPATCH_COPY_PACKED = bind("dispatch_copy_packed",
+                FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG));
 
         // Unary elementwise (trigonometric & exponential)
         static final FunctionDescriptor UNARY_DESC = FunctionDescriptor.of(
@@ -206,6 +208,10 @@ public final class NativeBindings {
         static final MethodHandle DISPATCH_CAST_F32_TO_F16 = bind("dispatch_cast_f32_to_f16",
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG));
         static final MethodHandle DISPATCH_CAST_F16_TO_F32 = bind("dispatch_cast_f16_to_f32",
+                FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG));
+        static final MethodHandle DISPATCH_CAST_F32_TO_BF16 = bind("dispatch_cast_f32_to_bf16",
+                FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG));
+        static final MethodHandle DISPATCH_CAST_BF16_TO_F32 = bind("dispatch_cast_bf16_to_f32",
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG));
         static final MethodHandle DISPATCH_MATMUL_F32_F16 = bind("dispatch_matmul_f32_f16",
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT));
@@ -362,6 +368,10 @@ public final class NativeBindings {
         return (int) Holder.DISPATCH_COPY_STRIDED.invokeExact(src, out, srcOffset, rank, shape, srcStrides, len);
     }
 
+    public static int dispatchCopyPacked(long src, long out, long len) throws Throwable {
+        return (int) Holder.DISPATCH_COPY_PACKED.invokeExact(src, out, len);
+    }
+
     public static int dispatchMathUnary(int opIndex, long a, long out, int rank,
                                         MemorySegment shape, MemorySegment stridesA, MemorySegment stridesC,
                                         long length, int isContiguous) throws Throwable {
@@ -443,6 +453,14 @@ public final class NativeBindings {
 
     public static int dispatchCastF16ToF32(long src, long out, long length) throws Throwable {
         return (int) Holder.DISPATCH_CAST_F16_TO_F32.invokeExact(src, out, length);
+    }
+
+    public static int dispatchCastF32ToBF16(long src, long out, long length) throws Throwable {
+        return (int) Holder.DISPATCH_CAST_F32_TO_BF16.invokeExact(src, out, length);
+    }
+
+    public static int dispatchCastBF16ToF32(long src, long out, long length) throws Throwable {
+        return (int) Holder.DISPATCH_CAST_BF16_TO_F32.invokeExact(src, out, length);
     }
 
     public static int dispatchMatmulF32F16(long a, long bF16, long out, int m, int n, int k, int flags) throws Throwable {

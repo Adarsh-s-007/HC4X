@@ -520,6 +520,45 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
+/// WGSL helpers that encode/decode the two BF16 halves of a packed `u32` KV-cache word.
+/// The layout matches `pack2x16float` (element `2i` in the low half, `2i + 1` in the high half);
+/// only the 16-bit encoding differs. Rounding is round-to-nearest-even and NaNs stay quiet NaNs,
+/// matching the CPU `f32_to_bf16_bits`.
+const BF16_KV_HELPERS: &str = r#"
+fn hc4x_f32_to_bf16_bits(val: f32) -> u32 {
+    let bits = bitcast<u32>(val);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+        return (bits >> 16u) | 0x0040u;
+    }
+    let lsb = (bits >> 16u) & 1u;
+    return (bits + 0x7FFFu + lsb) >> 16u;
+}
+
+fn hc4x_pack2_bf16(v: vec2<f32>) -> u32 {
+    return hc4x_f32_to_bf16_bits(v.x) | (hc4x_f32_to_bf16_bits(v.y) << 16u);
+}
+
+fn hc4x_unpack2_bf16(bits: u32) -> vec2<f32> {
+    return vec2<f32>(bitcast<f32>(bits << 16u), bitcast<f32>(bits & 0xFFFF0000u));
+}
+"#;
+
+/// Rewrites a packed-`F16` KV-cache kernel (`kv_append`, `rope_kv_append`, online-softmax
+/// attention, and their `_dyn` variants) into its `BF16` twin.
+///
+/// Both formats share the `u32`-pair cache layout, bindings, push constants, and dispatch
+/// geometry, so only the `pack2x16float` / `unpack2x16float` calls change.
+pub fn wgsl_packed_kv_to_bf16(f16_src: &str) -> String {
+    debug_assert!(
+        f16_src.contains("pack2x16float("),
+        "BF16 KV rewrite expects a packed-F16 KV kernel"
+    );
+    f16_src
+        .replace("unpack2x16float(", "hc4x_unpack2_bf16(")
+        .replace("pack2x16float(", "hc4x_pack2_bf16(")
+        .replacen("@compute", &format!("{BF16_KV_HELPERS}\n@compute"), 1)
+}
+
 /// Computes the 1D X-workgroup dispatch count for [`wgsl_rope_kv_append`].
 pub const fn rope_kv_append_dispatch_x(
     is_f16: bool,
@@ -1864,6 +1903,24 @@ mod tests {
     use crate::vulkan_fast::shaders::{CompileFlags, compile_wgsl_to_spv};
 
     #[test]
+    fn bf16_kv_rewrite_replaces_every_f16_pack_and_unpack() {
+        let sources = [
+            wgsl_kv_append(true).to_owned(),
+            wgsl_kv_append_dyn(true),
+            wgsl_rope_kv_append(true).to_owned(),
+            wgsl_rope_kv_append_dyn(true),
+            wgsl_attention_online_softmax_hd(true, AttnSubgroupMode::FixedWave32, true, 128),
+            wgsl_attention_online_softmax_dyn(true, AttnSubgroupMode::PortableFallback, true, 256),
+        ];
+        for src in sources {
+            let bf16 = wgsl_packed_kv_to_bf16(&src);
+            assert!(!bf16.contains("2x16float("), "F16 pack/unpack left in BF16 kernel");
+            assert!(bf16.contains("hc4x_pack2_bf16(") || bf16.contains("hc4x_unpack2_bf16("));
+            assert_eq!(bf16.matches("@compute").count(), 1);
+        }
+    }
+
+    #[test]
     fn all_llm_op_shaders_compile_cleanly() {
         let flags = CompileFlags::default();
         let cases: &[(&str, &str)] = &[
@@ -1894,6 +1951,10 @@ mod tests {
             ("kv_append_f32_dyn", wgsl_kv_append_dyn(false)),
             ("rope_kv_append_f16_dyn", wgsl_rope_kv_append_dyn(true)),
             ("rope_kv_append_f32_dyn", wgsl_rope_kv_append_dyn(false)),
+            ("kv_append_bf16", wgsl_packed_kv_to_bf16(wgsl_kv_append(true))),
+            ("kv_append_bf16_dyn", wgsl_packed_kv_to_bf16(&wgsl_kv_append_dyn(true))),
+            ("rope_kv_append_bf16", wgsl_packed_kv_to_bf16(wgsl_rope_kv_append(true))),
+            ("rope_kv_append_bf16_dyn", wgsl_packed_kv_to_bf16(&wgsl_rope_kv_append_dyn(true))),
         ] {
             compile_wgsl_to_spv(name, &src, "main", flags)
                 .unwrap_or_else(|e| panic!("failed {name}: {e}"));
@@ -1935,6 +1996,15 @@ mod tests {
                             f,
                         )
                         .expect("attn spv");
+                        if is_f16 {
+                            compile_wgsl_to_spv(
+                                &format!("attn_bf16_{mode:?}_dec{is_dec}_hd{max_hd}"),
+                                &wgsl_packed_kv_to_bf16(&attn),
+                                "main",
+                                f,
+                            )
+                            .expect("attn bf16 spv");
+                        }
                         if is_dec {
                             let attn_dyn =
                                 wgsl_attention_online_softmax_dyn(is_f16, mode, true, max_hd);
@@ -1945,6 +2015,15 @@ mod tests {
                                 f,
                             )
                             .expect("attn dyn spv");
+                            if is_f16 {
+                                compile_wgsl_to_spv(
+                                    &format!("attn_dyn_bf16_{mode:?}_hd{max_hd}"),
+                                    &wgsl_packed_kv_to_bf16(&attn_dyn),
+                                    "main",
+                                    f,
+                                )
+                                .expect("attn dyn bf16 spv");
+                            }
                         }
                     }
                 }

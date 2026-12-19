@@ -411,3 +411,60 @@ fn vulkan_fast_llama_qwen2_qwen3_gemma_parity() {
         let _ = fs::remove_file(&path);
     }
 }
+
+#[test]
+fn vulkan_fast_bf16_kv_prefill_decode_parity() {
+    if !is_available() {
+        return;
+    }
+
+    let mut path = std::env::temp_dir();
+    path.push("hc4x_vfast_bf16_kv.gguf");
+    write_f16_test_gguf(&path, "gemma3", true, true);
+    let prompt = [1u32, 3, 4, 5, 6];
+
+    let (mut f32_runner, _, _) =
+        VulkanFastRunner::load_with_dtype(&path, hc4rs::DType::F32, 128, hc4rs::DType::F32).unwrap();
+    let (mut bf16_runner, _, _) =
+        VulkanFastRunner::load_with_dtype(&path, hc4rs::DType::F32, 128, hc4rs::DType::BF16).unwrap();
+    assert_eq!(bf16_runner.kv_dtype(), hc4rs::DType::BF16);
+
+    let f32_prefill = f32_runner.prefill_last(&prompt, 0, false, false).unwrap().1.unwrap();
+    let bf16_prefill = bf16_runner.prefill_last(&prompt, 0, false, false).unwrap().1.unwrap();
+    let f32_decode = f32_runner.decode_step(7, prompt.len(), false, false).unwrap().1.unwrap();
+    let bf16_decode = bf16_runner.decode_step(7, prompt.len(), false, false).unwrap().1.unwrap();
+
+    for (stage, reference, got) in [
+        ("prefill", &f32_prefill, &bf16_prefill),
+        ("decode", &f32_decode, &bf16_decode),
+    ] {
+        let max_diff = reference
+            .iter()
+            .zip(got)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            cosine_sim(reference, got) > 0.999 && max_diff < 0.05,
+            "BF16 KV {stage} diverged: max_diff={max_diff}"
+        );
+    }
+
+    // Greedy decode replays the pre-recorded decode graph (`*_dyn` BF16 pipelines); it must
+    // match dynamic per-step recording token-for-token across several positions.
+    let greedy_seq = |runner: &mut VulkanFastRunner, disable_graph: bool| -> Vec<u32> {
+        runner.reset_kv_cache();
+        runner.set_disable_decode_graph(disable_graph);
+        let mut tok = runner.prefill_last(&prompt, 0, true, false).unwrap().0.unwrap();
+        let mut out = vec![tok];
+        for step in 0..4usize {
+            tok = runner.decode_step(tok, prompt.len() + step, true, false).unwrap().0.unwrap();
+            out.push(tok);
+        }
+        out
+    };
+    let graph_on = greedy_seq(&mut bf16_runner, false);
+    let graph_off = greedy_seq(&mut bf16_runner, true);
+    assert_eq!(graph_on, graph_off, "BF16 KV decode graph diverged from dynamic recording");
+
+    let _ = fs::remove_file(&path);
+}

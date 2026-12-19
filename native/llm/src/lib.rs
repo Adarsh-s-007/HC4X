@@ -123,7 +123,7 @@ impl UnifiedLlmRunner {
         let _ = try_vulkan_fast;
 
         let model = Model::load_with_dtype(path_ref, target_dtype)?;
-        let eff_kv = if !model.config.head_dim.is_multiple_of(2) && kv_dtype == DType::F16 {
+        let eff_kv = if !model.config.head_dim.is_multiple_of(2) && matches!(kv_dtype, DType::F16 | DType::BF16) {
             DType::F32
         } else {
             kv_dtype
@@ -247,12 +247,12 @@ pub struct Model {
 
 impl Model {
     /// Loads a model from a `.gguf` file, a `.safetensors` file, an index JSON, or a HuggingFace model directory.
-    /// HF float checkpoints default to `F16` weights on GPU (`DType::F16`).
+    /// Floating-point checkpoint weights default to packed `F16`; `F32` and `BF16` are also supported.
     pub fn load(path: impl AsRef<Path>) -> Hc4jResult<Self> {
         Self::load_with_dtype(path, DType::F16)
     }
 
-    /// Loads a model with an explicit target dtype (`F16` or `F32`) for non-quantized checkpoints.
+    /// Loads a model with an explicit target dtype (`F16`, `BF16`, or `F32`) for non-quantized checkpoints.
     pub fn load_with_dtype(path: impl AsRef<Path>, target_dtype: DType) -> Hc4jResult<Self> {
         Engine::init()?;
         let p = path.as_ref();
@@ -288,7 +288,7 @@ impl Model {
         } else {
             let gguf = GgufFile::open(p)?;
             let config = ModelConfig::from_gguf(&gguf)?;
-            let weights = ModelWeights::from_gguf(&gguf, &config)?;
+            let weights = ModelWeights::from_gguf_with_dtype(&gguf, &config, target_dtype)?;
             let mut tokenizer = Tokenizer::from_gguf(&gguf)?;
             if tokenizer.bos_token_id.is_none() {
                 tokenizer.bos_token_id = config.bos_token_id;
@@ -314,7 +314,8 @@ impl Model {
         Ok((runner, self.tokenizer, self.chat_template))
     }
 
-    /// Consumes the weights and builds a stateful [`LlmRunner`] with explicit KV cache dtype (`DType::F16` or `DType::F32`).
+    /// Consumes the weights and builds a stateful [`LlmRunner`] with explicit KV cache dtype
+    /// (`DType::F16`, `DType::BF16`, or `DType::F32`).
     pub fn into_runner_with_kv_dtype(
         self,
         max_seq_len: usize,

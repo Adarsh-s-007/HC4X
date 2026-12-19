@@ -1,4 +1,4 @@
-//! Unified GPU weight representation (`F32`, `F16`, `QuantizedTensor`) and zero-bloat
+//! Unified GPU weight representation (`F32`, `F16`, `BF16`, `QuantizedTensor`) and zero-bloat
 //! loaders for GGUF (`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`/`F16`/`F32`) and HuggingFace `.safetensors`.
 
 use std::path::Path;
@@ -8,12 +8,13 @@ use hc4rs::{DType, GgufFile, Hc4jError, Hc4jResult, Linalg, Nn, QuantizedTensor,
 use crate::config::{ModelArch, ModelConfig};
 use crate::safetensors::SafetensorsReader;
 
-/// Weight matrix stored natively in GPU memory as `F32`, packed `F16`, GGML `QuantizedTensor`,
+/// Weight matrix stored natively in GPU memory as `F32`, packed `F16`/`BF16`, GGML `QuantizedTensor`,
 /// or offloaded onto distributed Tensor-Parallel rank buffers (`ShardedOffload`).
 #[derive(Debug, Clone)]
 pub enum WeightMatrix {
     F32(Tensor),
     F16(Tensor),
+    BF16(Tensor),
     Quant(QuantizedTensor),
     ShardedOffload { shape: Vec<usize> },
 }
@@ -22,7 +23,7 @@ impl WeightMatrix {
     /// Returns logical `[out_features, in_features]` shape.
     pub fn shape(&self) -> &[usize] {
         match self {
-            Self::F32(t) | Self::F16(t) => t.shape(),
+            Self::F32(t) | Self::F16(t) | Self::BF16(t) => t.shape(),
             Self::Quant(q) => q.shape(),
             Self::ShardedOffload { shape } => shape,
         }
@@ -32,6 +33,7 @@ impl WeightMatrix {
     pub fn linear_transposed(&self, x: &Tensor, bias: Option<&Tensor>) -> Hc4jResult<Tensor> {
         match self {
             Self::F32(w) | Self::F16(w) => Nn::linear_transposed(x, w, bias),
+            Self::BF16(w) => Nn::linear_transposed(x, &w.to_f32()?, bias),
             Self::Quant(q) => {
                 let y = Linalg::matmul_quantized(x, q)?;
                 match bias {
@@ -49,6 +51,7 @@ impl WeightMatrix {
     pub fn embedding(&self, token_ids: &Tensor) -> Hc4jResult<Tensor> {
         match self {
             Self::F32(w) | Self::F16(w) => Nn::embedding(w, token_ids),
+            Self::BF16(w) => Nn::embedding(&w.to_f32()?, token_ids),
             Self::Quant(q) => Nn::embedding_quantized(q, token_ids),
             Self::ShardedOffload { .. } => Err(Hc4jError::InvalidParam(
                 "embedding weight is offloaded across distributed ranks",
@@ -61,15 +64,16 @@ impl WeightMatrix {
         match self {
             Self::F32(t) => (t.numel() as u64) * 4,
             Self::F16(t) => (t.numel() as u64) * 2,
+            Self::BF16(t) => (t.numel() as u64) * 2,
             Self::Quant(q) => q.byte_size(),
             Self::ShardedOffload { .. } => 0,
         }
     }
 
-    /// Returns `F16` tensor if stored as `F16`, or `F32` tensor if stored as `F32` (`None` if quantized/offloaded).
+    /// Returns the stored float tensor (`None` if quantized/offloaded).
     pub fn as_tensor(&self) -> Option<&Tensor> {
         match self {
-            Self::F32(t) | Self::F16(t) => Some(t),
+            Self::F32(t) | Self::F16(t) | Self::BF16(t) => Some(t),
             Self::Quant(_) | Self::ShardedOffload { .. } => None,
         }
     }
@@ -81,6 +85,10 @@ impl WeightMatrix {
         match self {
             Self::F32(t) => Ok((t.raw_bytes()?, 0, 1, 4)),
             Self::F16(t) => Ok((t.raw_bytes()?, 1, 2, 4)),
+            Self::BF16(t) => {
+                let f32_weights = t.to_f32()?;
+                Ok((f32_weights.raw_bytes()?, 0, 1, 4))
+            }
             Self::Quant(q) => {
                 let qt = q.quant_type();
                 Ok((q.raw_bytes()?, (qt as u32) + 2, qt.block_size(), qt.block_bytes()))
@@ -166,6 +174,23 @@ fn try_concat_weights(mats: &[&WeightMatrix]) -> Hc4jResult<Option<WeightMatrix>
                 }
             }
             Ok(Some(WeightMatrix::F16(Tensor::from_slice_f16_bits(
+                &merged_u16,
+                &[sum_rows, cols],
+            )?)))
+        }
+        WeightMatrix::BF16(_) => {
+            if !mats.iter().all(|m| matches!(m, WeightMatrix::BF16(_))) {
+                return Ok(None);
+            }
+            let mut merged_u16 = Vec::with_capacity(sum_rows * cols);
+            for m in mats {
+                let WeightMatrix::BF16(t) = m else { unreachable!() };
+                let raw = t.raw_bytes()?;
+                for pair in raw.as_chunks::<2>().0 {
+                    merged_u16.push(u16::from_le_bytes(*pair));
+                }
+            }
+            Ok(Some(WeightMatrix::BF16(Tensor::from_slice_bf16_bits(
                 &merged_u16,
                 &[sum_rows, cols],
             )?)))
@@ -285,7 +310,7 @@ impl ModelWeights {
         let path = path.as_ref();
         if path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
             let gguf = GgufFile::open(path)?;
-            Self::from_gguf(&gguf, config)
+            Self::from_gguf_with_dtype(&gguf, config, target_float_dtype)
         } else {
             let reader = SafetensorsReader::open(path)?;
             Self::from_safetensors(&reader, config, target_float_dtype)
@@ -294,12 +319,24 @@ impl ModelWeights {
 
     /// Loads weights from an already-opened [`GgufFile`], keeping quantized tensors natively quantized in VRAM.
     pub fn from_gguf(gguf: &GgufFile, config: &ModelConfig) -> Hc4jResult<Self> {
+        Self::from_gguf_with_dtype(gguf, config, DType::F16)
+    }
+
+    /// Loads weights from a [`GgufFile`]. Quantized, `F32`, and `F16` tensors keep their native
+    /// storage; `BF16` tensors stay `BF16` when `target_float_dtype` is `BF16` and are otherwise
+    /// converted to packed `F16` (the historical default).
+    pub fn from_gguf_with_dtype(gguf: &GgufFile, config: &ModelConfig, target_float_dtype: DType) -> Hc4jResult<Self> {
+        if target_float_dtype == DType::I32 {
+            return Err(Hc4jError::InvalidParam("target_float_dtype must be F32, F16, or BF16"));
+        }
         let load_matrix = |name: &str| -> Hc4jResult<WeightMatrix> {
             let info = gguf.tensor_info(name).ok_or(Hc4jError::NotFound)?;
             if info.ggml_type.to_quant_type().is_some() {
                 Ok(WeightMatrix::Quant(gguf.load_quantized_tensor(name)?))
             } else if info.ggml_type == hc4rs::GgmlType::F32 {
                 Ok(WeightMatrix::F32(gguf.load_f32_tensor(name)?))
+            } else if info.ggml_type == hc4rs::GgmlType::BF16 && target_float_dtype == DType::BF16 {
+                Ok(WeightMatrix::BF16(gguf.load_bf16_tensor(name)?))
             } else {
                 Ok(WeightMatrix::F16(gguf.load_f16_tensor(name)?))
             }
@@ -370,8 +407,10 @@ impl ModelWeights {
         target_float_dtype: DType,
     ) -> Hc4jResult<Self> {
         let dtype = match target_float_dtype {
-            DType::F32 | DType::F16 => target_float_dtype,
-            DType::I32 => return Err(Hc4jError::InvalidParam("target_float_dtype must be F32 or F16")),
+            DType::F32 | DType::F16 | DType::BF16 => target_float_dtype,
+            DType::I32 => {
+                return Err(Hc4jError::InvalidParam("target_float_dtype must be F32, F16, or BF16"));
+            }
         };
         let gemma_norm_offset = config.arch == ModelArch::Gemma && !config.from_gguf;
         let has_4_norms = reader.has_tensor("model.layers.0.pre_feedforward_layernorm.weight");
@@ -381,6 +420,7 @@ impl ModelWeights {
             Ok(match dtype {
                 DType::F32 => WeightMatrix::F32(t),
                 DType::F16 => WeightMatrix::F16(t),
+                DType::BF16 => WeightMatrix::BF16(t),
                 DType::I32 => unreachable!(),
             })
         };

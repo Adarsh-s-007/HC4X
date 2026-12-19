@@ -138,6 +138,75 @@ fn main(
 }
 "#;
 
+pub const CAST_F32_TO_BF16_WGSL: &str = r#"
+struct Params {
+    params: vec4<u32>,
+}
+
+@group(0) @binding(0) var<storage, read_write> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+fn f32_to_bf16_bits(value: f32) -> u32 {
+    let bits = bitcast<u32>(value);
+    let abs_bits = bits & 0x7fffffffu;
+    if (abs_bits > 0x7f800000u) {
+        return (bits >> 16u) | 0x40u;
+    }
+    let lsb = (bits >> 16u) & 1u;
+    return (bits + 0x7fffu + lsb) >> 16u;
+}
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let tid = gid.x + gid.y * (nwg.x * 256u);
+    let length = p.params.x;
+    let total_words = (length + 1u) >> 1u;
+    if (tid >= total_words) { return; }
+
+    let i0 = tid * 2u;
+    let i1 = i0 + 1u;
+    let lo = f32_to_bf16_bits(src[i0]);
+    var hi = 0u;
+    if (i1 < length) {
+        hi = f32_to_bf16_bits(src[i1]);
+    }
+    out[tid] = lo | (hi << 16u);
+}
+"#;
+
+pub const CAST_BF16_TO_F32_WGSL: &str = r#"
+struct Params {
+    params: vec4<u32>,
+}
+
+@group(0) @binding(0) var<storage, read_write> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let tid = gid.x + gid.y * (nwg.x * 256u);
+    let length = p.params.x;
+    let total_words = (length + 1u) >> 1u;
+    if (tid >= total_words) { return; }
+
+    let pair = src[tid];
+    let i0 = tid * 2u;
+    let i1 = i0 + 1u;
+    out[i0] = bitcast<f32>((pair & 0xffffu) << 16u);
+    if (i1 < length) {
+        out[i1] = bitcast<f32>(pair & 0xffff0000u);
+    }
+}
+"#;
+
 /// Generates a bit-preserving same-dtype elementwise copy WGSL shader (`f32->f32` or `i32->i32`).
 pub fn generate_same_dtype_copy_wgsl(dtype: DataType) -> String {
     let ty = dtype.wgsl_scalar();
@@ -269,4 +338,62 @@ pub fn run_cast_f32_to_f16(id_src: TensorId, id_out: TensorId, length: u64) -> H
 /// Unpacks `length` IEEE-754 `f16` elements (`u32` pairs) into contiguous `f32` elements.
 pub fn run_cast_f16_to_f32(id_src: TensorId, id_out: TensorId, length: u64) -> Hc4jResult<()> {
     run_packed_f16_cast(id_src, id_out, length, true)
+}
+
+fn run_packed_bf16_cast(
+    id_src: TensorId,
+    id_out: TensorId,
+    length: u64,
+    src_is_bf16: bool,
+) -> Hc4jResult<()> {
+    if length == 0 {
+        return Err(Hc4jError::InvalidParam("length must be non-zero"));
+    }
+    let mgr = manager()?;
+    let engine = mgr.engine();
+
+    let packed_bytes = (length.checked_mul(2).ok_or(Hc4jError::InvalidParam("overflow"))? + 3) & !3;
+    let f32_bytes = length.checked_mul(4).ok_or(Hc4jError::InvalidParam("overflow"))?;
+    let (req_src_bytes, req_out_bytes, pipeline_name, wgsl, label) = if src_is_bf16 {
+        (packed_bytes, f32_bytes, "cast_bf16_to_f32", CAST_BF16_TO_F32_WGSL, "cast (bf16->f32)")
+    } else {
+        (f32_bytes, packed_bytes, "cast_f32_to_bf16", CAST_F32_TO_BF16_WGSL, "cast (f32->bf16)")
+    };
+
+    let resident = mgr.acquire_resident(&[id_src, id_out])?;
+    if resident.spans[0].size < req_src_bytes {
+        return Err(Hc4jError::InvalidParam("source buffer smaller than requested elements"));
+    }
+    if resident.spans[1].size < req_out_bytes {
+        return Err(Hc4jError::InvalidParam("output buffer smaller than requested elements"));
+    }
+
+    let total_words = length.div_ceil(2);
+    let grid = grid_for_threads(engine, total_words)?;
+    let pipeline = engine.get_or_compile(pipeline_name, "main", wgsl)?;
+
+    let len_u32 = u32::try_from(length).map_err(|_| Hc4jError::Unsupported("length exceeds u32"))?;
+    let trap = ErrorTrap::push(&engine.device);
+    let recorded = engine.stream.record(1, label, |rec| {
+        let uniform = rec.uniform(&params_bytes([len_u32, 0, 0, 0]))?;
+        let bg = bind_group(
+            engine,
+            &pipeline,
+            vec![resident.spans[0].binding(), resident.spans[1].binding(), uniform],
+        );
+        rec.dispatch(&pipeline, &bg, grid, req_src_bytes + req_out_bytes);
+        Ok(())
+    });
+    let trapped = trap.finish();
+    recorded.and(trapped)
+}
+
+/// Converts contiguous `f32` elements into packed IEEE-754 `bf16` (`u32` pairs).
+pub fn run_cast_f32_to_bf16(id_src: TensorId, id_out: TensorId, length: u64) -> Hc4jResult<()> {
+    run_packed_bf16_cast(id_src, id_out, length, false)
+}
+
+/// Unpacks contiguous IEEE-754 `bf16` elements (`u32` pairs) into `f32`.
+pub fn run_cast_bf16_to_f32(id_src: TensorId, id_out: TensorId, length: u64) -> Hc4jResult<()> {
+    run_packed_bf16_cast(id_src, id_out, length, true)
 }

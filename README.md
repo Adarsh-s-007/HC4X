@@ -26,7 +26,7 @@
 - **Never-OOM 3-Tier Memory & Exact Convex Optimizer:** Automatically keep large models and intermediate tensors running when VRAM fills up.  
   *Under the hood:* Lock-free VRAM → Host RAM → auto-detecting Disk spill allocator with epoch quarantine, paired with Exact Theorems 1–4 ($O(N^2 2^N)$ bottleneck-TSP, MST island dendrogram, 3-tier convex spill with Host CPU node + $O(m \log m)$ minimax, and Zero-Waste Split-KV Straggler Reclamation).
 - **Zero-Runtime GGUF + Safetensors Inference:** Serve local or HuggingFace (`hf://`) Llama 3, Qwen2.5, Qwen3, Mistral, and Dense Gemma models directly from one native binary (`hc4x run` / `hc4x serve`).
-- **Two-Tier Multi-Language Ecosystem:** Tier-1 Rust (`hc4rs`) and Java 25 (`hc4j`, strictly `java.base`-only JPMS) runtimes paired with Tier-2 Python (`hc4py`) and community SDKs bound cleanly over 116 panic-guarded C99 functions in `native/include/hc4x.h`.
+- **Two-Tier Multi-Language Ecosystem:** Tier-1 Rust (`hc4rs`) and Java 25 (`hc4j`, strictly `java.base`-only JPMS) runtimes paired with Tier-2 Python (`hc4py`) and community SDKs bound cleanly over 119 panic-guarded C99 functions in `native/include/hc4x.h`.
 
 > Want the 5-minute guided walkthrough with visual diagrams? Read **[How `hc4x` Works](docs/guide/how-hc4x-works.md)**.
 
@@ -106,7 +106,8 @@ hc4x bench --quick
 
 Useful runtime flags & environment knobs for `hc4x run` / `hc4x serve`:
 - `--backend <auto|vulkan-fast|wgpu>` — auto-select bare-metal `ash` `vulkan-fast` on Linux/Windows Vulkan (`auto`, default) or force `wgpu`.
-- `--kv-dtype <f16|f32>` — `F16` KV cache by default (halves KV VRAM and doubles decode attention bandwidth).
+- `--dtype <f16|bf16|f32>` — target storage for non-quantized model weights (`f16` by default). With `bf16`, `wgpu` keeps BF16 weights packed (math runs in F32), while `vulkan-fast` has no BF16 GEMV and widens BF16 safetensors weights to exact F32.
+- `--kv-dtype <f16|bf16|f32>` — KV-cache storage dtype (`f16` by default). Packed `f16` and `bf16` caches both use 2 bytes per element, halving KV VRAM and doubling decode-attention bandwidth versus `f32`.
 - `--profile` — prints CPU encode time and per-stage `VkQueryPool` GPU timestamps (`norm`, `qkv`, `rope_kv`, `attn`, `o_proj`, `mlp`, `lm_head`, `argmax`).
 - `--distributed [ranks]` — enables persistent zero-reupload Split-KV decode + Tensor-Parallel MLP across GPUs (`0` = auto-detect).
 - `HC4X_DISABLE_COOPMAT=1` — disables `VK_KHR_cooperative_matrix` Tensor Core prefill for A/B benchmarking against tiled WGSL.
@@ -187,7 +188,7 @@ flowchart TB
         PY["hc4py Python 3.10+ SDK<br/>(ctypes + NumPy interop)"]
     end
 
-    ABI["native/ffi -> native/include/hc4x.h<br/>116 Panic-Guarded C99 Functions · 13 Structs"]
+    ABI["native/ffi -> native/include/hc4x.h<br/>119 Panic-Guarded C99 Functions · 13 Structs"]
 
     subgraph Core["native/core (hc4rs Core Engine — Dual Execution Paths)"]
         VF["Bare-Metal ash Vulkan-Fast<br/>Single-VkCommandBuffer · OpSDot dp4a GEMV<br/>Pure-Rust VK_KHR_cooperative_matrix Q4_K/F16"]

@@ -128,6 +128,38 @@ class F16AndTransformerOpsTest {
     }
 
     @Test
+    @DisplayName("BF16 storage and GPU f32 conversion round trip")
+    void testBf16StorageAndCastRoundTrip() {
+        float[] input = {1.0f, -2.0f, 3.5f, 1.00390625f, 1.01171875f};
+        short[] expectedBits = {(short) 0x3f80, (short) 0xc000, (short) 0x4060, (short) 0x3f80, (short) 0x3f82};
+        float[] expectedFloats = {1.0f, -2.0f, 3.5f, 1.0f, 1.015625f};
+
+        try (Tensor f32 = Tensor.fromArray(input, input.length);
+             Tensor bf16 = f32.cast(DType.bf16);
+             Tensor roundTrip = bf16.cast(DType.f32);
+             Tensor raw = Tensor.fromBFloatBits(expectedBits, expectedBits.length);
+             Tensor copiedRaw = raw.copy()) {
+            assertEquals(DType.bf16, bf16.getDType());
+            assertArrayEquals(expectedBits, bf16.toBFloatBitsArray());
+            assertArrayEquals(expectedFloats, roundTrip.toFloatArray(), 0.0f);
+            assertArrayEquals(expectedBits, raw.toBFloatBitsArray());
+            assertArrayEquals(expectedBits, copiedRaw.toBFloatBitsArray());
+        }
+
+        try (Tensor matrix = Tensor.fromArray(new float[]{1.0f, 2.0f, 3.0f, 4.0f}, 2, 2).cast(DType.bf16);
+             Tensor transposed = matrix.transpose()) {
+            assertThrows(UnsupportedOperationException.class, transposed::copy);
+        }
+
+        try (Tensor a = Tensor.fromArray(new float[]{2.0f, -1.0f}, 1, 2);
+             Tensor bF32 = Tensor.fromArray(new float[]{0.5f, 1.5f, -2.0f, 4.0f}, 2, 2);
+             Tensor bBF16 = bF32.cast(DType.bf16);
+             Tensor product = a.matmulTransposedB(bBF16)) {
+            assertArrayEquals(new float[]{-0.5f, -8.0f}, product.toFloatArray(), 1e-5f);
+        }
+    }
+
+    @Test
     @DisplayName("Mixed precision f32 x f16 GEMM and GEMV (both standard and transposed B)")
     void testMixedPrecisionMatmulF32F16() {
         int m = 17;

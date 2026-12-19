@@ -1,7 +1,7 @@
 //! Bare-metal `ash` Vulkan direct-compute LLM inference engine (`VulkanFastRunner`).
 //!
 //! Executes the full transformer graph (Llama 3 / SmolLM2, Qwen2.5, Qwen3, Mistral,
-//! Dense Gemma 2/3/4; GGUF & HF Safetensors; F16 & F32 KV cache) in a single
+//! Dense Gemma 2/3/4; GGUF & HF Safetensors; F16, BF16 & F32 KV caches) in a single
 //! `VkCommandBuffer` per forward step with pre-allocated static descriptor sets,
 //! push constants, SPIR-V 1.6 hardware `OpSDot` (`dp4a`) quantized GEMV, and 4-byte
 //! GPU greedy argmax readback — completely bypassing `wgpu-core`.
@@ -235,7 +235,7 @@ pub struct VulkanFastRunner {
     has_any_quant_layer: bool,
     max_quant_dequant_u32_elems: usize,
 
-    // Persistent VRAM KV-cache (`F16` packed u32 pairs or `F32`)
+    // Persistent VRAM KV-cache (packed `F16`/`BF16` u32 pairs or `F32`)
     k_caches: Vec<FastBuf>,
     v_caches: Vec<FastBuf>,
 
@@ -248,6 +248,65 @@ pub struct VulkanFastRunner {
     decode_cmd_greedy: Option<CachedCommandBuffer>,
     decode_cmd_greedy_profiled: Option<CachedCommandBuffer>,
     last_profiler: Option<FastOpProfiler>,
+}
+
+/// `vulkan_fast` pipeline names for one KV-cache storage format (`F16`, `BF16`, or `F32`).
+#[derive(Clone, Copy)]
+struct KvPipes {
+    kv_append: &'static str,
+    kv_append_dyn: &'static str,
+    rope_kv_append: &'static str,
+    rope_kv_append_dyn: &'static str,
+    prefill_attn: &'static str,
+    decode_attn: &'static str,
+    decode_attn_dyn: &'static str,
+}
+
+impl KvPipes {
+    fn for_kv(kv_dtype: DType, head_dim: usize) -> Hc4jResult<Self> {
+        use pipe_names as p;
+        let hd128 = head_dim <= 128;
+        Ok(match kv_dtype {
+            DType::F16 => Self {
+                kv_append: p::KV_APPEND_F16,
+                kv_append_dyn: p::KV_APPEND_F16_DYN,
+                rope_kv_append: p::ROPE_KV_APPEND_F16,
+                rope_kv_append_dyn: p::ROPE_KV_APPEND_F16_DYN,
+                prefill_attn: if hd128 { p::ATTN_F16_128 } else { p::ATTN_F16 },
+                decode_attn: if hd128 { p::DECODE_ATTN_F16_128 } else { p::DECODE_ATTN_F16 },
+                decode_attn_dyn: if hd128 { p::DECODE_ATTN_F16_128_DYN } else { p::DECODE_ATTN_F16_DYN },
+            },
+            DType::BF16 => Self {
+                kv_append: p::KV_APPEND_BF16,
+                kv_append_dyn: p::KV_APPEND_BF16_DYN,
+                rope_kv_append: p::ROPE_KV_APPEND_BF16,
+                rope_kv_append_dyn: p::ROPE_KV_APPEND_BF16_DYN,
+                prefill_attn: if hd128 { p::ATTN_BF16_128 } else { p::ATTN_BF16 },
+                decode_attn: if hd128 { p::DECODE_ATTN_BF16_128 } else { p::DECODE_ATTN_BF16 },
+                decode_attn_dyn: if hd128 { p::DECODE_ATTN_BF16_128_DYN } else { p::DECODE_ATTN_BF16_DYN },
+            },
+            DType::F32 => Self {
+                kv_append: p::KV_APPEND_F32,
+                kv_append_dyn: p::KV_APPEND_F32_DYN,
+                rope_kv_append: p::ROPE_KV_APPEND_F32,
+                rope_kv_append_dyn: p::ROPE_KV_APPEND_F32_DYN,
+                prefill_attn: if hd128 { p::ATTN_F32_128 } else { p::ATTN_F32 },
+                decode_attn: if hd128 { p::DECODE_ATTN_F32_128 } else { p::DECODE_ATTN_F32 },
+                decode_attn_dyn: if hd128 { p::DECODE_ATTN_F32_128_DYN } else { p::DECODE_ATTN_F32_DYN },
+            },
+            DType::I32 => return Err(Hc4jError::InvalidParam("KV cache dtype must be F16, BF16, or F32")),
+        })
+    }
+}
+
+/// Packed KV caches (`F16`/`BF16`) store two values per `u32`; fused NeoX RoPE+append then needs
+/// an even number of rotary pairs per half.
+fn can_fuse_rope_kv_append(kv_dtype: DType, config: &ModelConfig) -> bool {
+    !is_packed_kv(kv_dtype) || config.rope_interleaved || (config.head_dim / 2).is_multiple_of(2)
+}
+
+fn is_packed_kv(kv_dtype: DType) -> bool {
+    matches!(kv_dtype, DType::F16 | DType::BF16)
 }
 
 fn ggml_to_weight_kind(t: GgmlType) -> Hc4jResult<WeightKind> {
@@ -362,6 +421,8 @@ fn read_sf_matrix(
     bias_name: Option<&str>,
     target_dtype: DType,
 ) -> Hc4jResult<LoadedLinear> {
+    // vulkan_fast has no BF16 GEMV: an explicit BF16 weight request is widened to exact F32.
+    let target_dtype = if target_dtype == DType::BF16 { DType::F32 } else { target_dtype };
     let info = reader.tensor_info(name).ok_or(Hc4jError::NotFound)?;
     if info.shape.len() != 2 {
         return Err(Hc4jError::InvalidParam("expected 2D matrix tensor in safetensors"));
@@ -627,10 +688,13 @@ impl VulkanFastRunner {
             };
 
         let eff_kv = match kv_dtype {
-            DType::F16 if config.head_dim.is_multiple_of(2) => DType::F16,
-            DType::F16 | DType::F32 => DType::F32,
-            DType::I32 => return Err(Hc4jError::InvalidParam("KV cache dtype must be F16 or F32")),
+            DType::F16 | DType::BF16 if config.head_dim.is_multiple_of(2) => kv_dtype,
+            DType::F16 | DType::BF16 | DType::F32 => DType::F32,
+            DType::I32 => return Err(Hc4jError::InvalidParam("KV cache dtype must be F16, BF16, or F32")),
         };
+        if eff_kv == DType::BF16 {
+            dev.precompile_bf16_kv_pipelines()?;
+        }
         let cap = max_seq_len.max(1).min(config.max_position_embeddings.max(1));
 
         let embed_kind = EmbedKind::from_weight_kind(embed_loaded.kind);
@@ -713,7 +777,7 @@ impl VulkanFastRunner {
         }
 
         // Allocate persistent KV caches
-        let kv_per_layer_bytes = if eff_kv == DType::F16 {
+        let kv_per_layer_bytes = if is_packed_kv(eff_kv) {
             (config.num_key_value_heads * cap * (config.head_dim / 2) * 4) as u64
         } else {
             (config.num_key_value_heads * cap * config.head_dim * 4) as u64
@@ -786,9 +850,8 @@ impl VulkanFastRunner {
         let set_argmax1 = dev.alloc_descriptor_set(&[&logits, &pvals, &pidxs])?;
         let set_argmax2 = dev.alloc_descriptor_set(&[&pvals, &pidxs, &argmax_out])?;
 
-        let is_f16_kv = eff_kv == DType::F16;
-        let can_fuse_rope_kv =
-            !is_f16_kv || config.rope_interleaved || (config.head_dim / 2).is_multiple_of(2);
+        let kv_pipes = KvPipes::for_kv(eff_kv, config.head_dim)?;
+        let can_fuse_rope_kv = can_fuse_rope_kv_append(eff_kv, &config);
         let pipe_embed = dev.pipeline_handle(pipe_names::EMBEDDING)?;
         let pipe_quant_q8 = if use_dp4a {
             Some(dev.pipeline_handle(pipe_names::QUANTIZE_Q8_1)?)
@@ -813,38 +876,12 @@ impl VulkanFastRunner {
         let pipe_split_qkv = dev.pipeline_handle(pipe_names::SPLIT_QKV)?;
         let pipe_rope = dev.pipeline_handle(pipe_names::ROPE)?;
         let pipe_rope_dyn = dev.pipeline_handle(pipe_names::ROPE_DYN)?;
-        let pipe_kv_append = dev.pipeline_handle(if is_f16_kv {
-            pipe_names::KV_APPEND_F16
-        } else {
-            pipe_names::KV_APPEND_F32
-        })?;
-        let pipe_kv_append_dyn = dev.pipeline_handle(if is_f16_kv {
-            pipe_names::KV_APPEND_F16_DYN
-        } else {
-            pipe_names::KV_APPEND_F32_DYN
-        })?;
-        let pipe_rope_kv_append = dev.pipeline_handle(if is_f16_kv {
-            pipe_names::ROPE_KV_APPEND_F16
-        } else {
-            pipe_names::ROPE_KV_APPEND_F32
-        })?;
-        let pipe_rope_kv_append_dyn = dev.pipeline_handle(if is_f16_kv {
-            pipe_names::ROPE_KV_APPEND_F16_DYN
-        } else {
-            pipe_names::ROPE_KV_APPEND_F32_DYN
-        })?;
-        let pipe_attn = dev.pipeline_handle(match (is_f16_kv, config.head_dim <= 128) {
-            (true, true) => pipe_names::DECODE_ATTN_F16_128,
-            (true, false) => pipe_names::DECODE_ATTN_F16,
-            (false, true) => pipe_names::DECODE_ATTN_F32_128,
-            (false, false) => pipe_names::DECODE_ATTN_F32,
-        })?;
-        let pipe_attn_dyn = dev.pipeline_handle(match (is_f16_kv, config.head_dim <= 128) {
-            (true, true) => pipe_names::DECODE_ATTN_F16_128_DYN,
-            (true, false) => pipe_names::DECODE_ATTN_F16_DYN,
-            (false, true) => pipe_names::DECODE_ATTN_F32_128_DYN,
-            (false, false) => pipe_names::DECODE_ATTN_F32_DYN,
-        })?;
+        let pipe_kv_append = dev.pipeline_handle(kv_pipes.kv_append)?;
+        let pipe_kv_append_dyn = dev.pipeline_handle(kv_pipes.kv_append_dyn)?;
+        let pipe_rope_kv_append = dev.pipeline_handle(kv_pipes.rope_kv_append)?;
+        let pipe_rope_kv_append_dyn = dev.pipeline_handle(kv_pipes.rope_kv_append_dyn)?;
+        let pipe_attn = dev.pipeline_handle(kv_pipes.decode_attn)?;
+        let pipe_attn_dyn = dev.pipeline_handle(kv_pipes.decode_attn_dyn)?;
         let pipe_gated_split = dev.pipeline_handle(pipe_names::GATED_SPLIT)?;
         let pipe_gated_sep = dev.pipeline_handle(pipe_names::GATED_SEP)?;
 
@@ -871,7 +908,7 @@ impl VulkanFastRunner {
         let q8_i_gx = quantize_q8_1_dispatch_x(inter, dev.is_sg32_exact());
         let rope_q_gx = ((config.num_attention_heads * (config.head_dim / 2)) as u32).div_ceil(256);
         let rope_k_gx = ((config.num_key_value_heads * (config.head_dim / 2)) as u32).div_ceil(256);
-        let kv_gx = rope_kv_append_dispatch_x(is_f16_kv, 1, config.num_key_value_heads, config.head_dim);
+        let kv_gx = rope_kv_append_dispatch_x(is_packed_kv(eff_kv), 1, config.num_key_value_heads, config.head_dim);
         let gated_gx = (inter as u32).div_ceil(256);
 
         let mut decode_ops = Vec::with_capacity(1 + layers.len() * 18 + 1);
@@ -1729,25 +1766,12 @@ impl VulkanFastRunner {
         let kv_dim = self.config.num_key_value_heads * self.config.head_dim;
         let inter = self.config.intermediate_size;
         let eps = self.config.rms_norm_eps;
-        let is_f16_kv = self.kv_dtype == DType::F16;
-        let can_fuse_rope_kv =
-            !is_f16_kv || self.config.rope_interleaved || (self.config.head_dim / 2).is_multiple_of(2);
-        let kv_append_pipe = if is_f16_kv {
-            pipe_names::KV_APPEND_F16
-        } else {
-            pipe_names::KV_APPEND_F32
-        };
-        let rope_kv_append_pipe = if is_f16_kv {
-            pipe_names::ROPE_KV_APPEND_F16
-        } else {
-            pipe_names::ROPE_KV_APPEND_F32
-        };
-        let attn_pipe = match (is_f16_kv, self.config.head_dim <= 128) {
-            (true, true) => pipe_names::ATTN_F16_128,
-            (true, false) => pipe_names::ATTN_F16,
-            (false, true) => pipe_names::ATTN_F32_128,
-            (false, false) => pipe_names::ATTN_F32,
-        };
+        let is_packed = is_packed_kv(self.kv_dtype);
+        let can_fuse_rope_kv = can_fuse_rope_kv_append(self.kv_dtype, &self.config);
+        let kv_pipes = KvPipes::for_kv(self.kv_dtype, self.config.head_dim)?;
+        let kv_append_pipe = kv_pipes.kv_append;
+        let rope_kv_append_pipe = kv_pipes.rope_kv_append;
+        let attn_pipe = kv_pipes.prefill_attn;
         let is_geglu = u32::from(self.config.use_geglu);
         let interleaved = u32::from(self.config.rope_interleaved);
         let scale = 1.0f32 / (self.config.head_dim as f32).sqrt();
@@ -2159,7 +2183,7 @@ impl VulkanFastRunner {
                     &self.v_caches[l],
                 ])?;
                 let kv_gx = rope_kv_append_dispatch_x(
-                    is_f16_kv,
+                    is_packed,
                     m,
                     self.config.num_key_value_heads,
                     self.config.head_dim,

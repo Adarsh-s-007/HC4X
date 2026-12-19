@@ -234,7 +234,7 @@ impl SafetensorsReader {
         Ok(buf)
     }
 
-    /// Loads `name` into GPU memory converted to `target_dtype` (`F32` or `F16`).
+    /// Loads `name` into GPU memory converted to `target_dtype` (`F32`, `F16`, or `BF16`).
     pub fn load_tensor(&self, name: &str, target_dtype: DType) -> Hc4jResult<Tensor> {
         let info = self.tensors.get(name).ok_or(Hc4jError::NotFound)?;
         let raw = self.read_raw_bytes(name)?;
@@ -249,6 +249,11 @@ impl SafetensorsReader {
                 memory::write_bytes(t.id(), &raw)?;
                 Ok(t)
             }
+            (SafetensorsDType::BF16, DType::BF16) => {
+                let t = Tensor::uninit(&info.shape, DType::BF16)?;
+                memory::write_bytes(t.id(), &raw)?;
+                Ok(t)
+            }
             (SafetensorsDType::F32, DType::F16) => {
                 let (chunks, _) = raw.as_chunks::<4>();
                 let bits: Vec<u16> = chunks
@@ -256,6 +261,24 @@ impl SafetensorsReader {
                     .map(|&c| f32_to_f16_bits(f32::from_le_bytes(c)))
                     .collect();
                 Tensor::from_slice_f16_bits(&bits, &info.shape)
+            }
+            (SafetensorsDType::F32, DType::BF16) => {
+                let bits: Vec<u16> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32_to_bf16_bits(f32::from_le_bytes(c)))
+                    .collect();
+                Tensor::from_slice_bf16_bits(&bits, &info.shape)
+            }
+            (SafetensorsDType::F16, DType::BF16) => {
+                let bits: Vec<u16> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| f32_to_bf16_bits(f16_bits_to_f32(u16::from_le_bytes(c))))
+                    .collect();
+                Tensor::from_slice_bf16_bits(&bits, &info.shape)
             }
             (SafetensorsDType::F16, DType::F32) => {
                 let (chunks, _) = raw.as_chunks::<2>();
@@ -281,7 +304,7 @@ impl SafetensorsReader {
                     .collect();
                 Tensor::from_slice_f16_bits(&bits, &info.shape)
             }
-            _ => Err(Hc4jError::Unsupported("target_dtype must be F32 or F16")),
+            _ => Err(Hc4jError::Unsupported("target_dtype must be F32, F16, or BF16")),
         }
     }
 }

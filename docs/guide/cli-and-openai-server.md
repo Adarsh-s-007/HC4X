@@ -19,8 +19,8 @@ Runs one-shot generation (`--prompt`) or an interactive multi-turn REPL (`/clear
 | `-n, --max-tokens <N>` | `256` | Max generated tokens (`--max-new-tokens` alias) |
 | `--max-seq-len <N>` | `2048` | Preallocated KV cache sequence length |
 | `--backend <kind>` | `auto` | Execution backend: `auto`, `vulkan-fast`, or `wgpu` (`HC4X_LLM_BACKEND` env) |
-| `--dtype <f16\|f32>` | `f16` | Target weight dtype for non-quantized checkpoints |
-| `--kv-dtype <f16\|f32>` | `f16` | KV-cache storage dtype (`f16` halves KV VRAM and 2× bandwidth; `f32` full precision) |
+| `--dtype <f16\|bf16\|f32>` | `f16` | Target weight dtype for non-quantized checkpoints. `bf16` keeps BF16 weights packed on `wgpu`; `vulkan-fast` (no BF16 GEMV) widens BF16 safetensors weights to F32. |
+| `--kv-dtype <f16\|bf16\|f32>` | `f16` | KV-cache storage dtype. Packed `f16` and `bf16` both halve KV VRAM and double decode-attention bandwidth; `f32` retains full precision. |
 | `--temp <float>` | `0.0` | Sampling temperature (`0.0` = GPU `argmax` greedy with 4-byte readback) |
 | `--top-k <N>` | `40` | Top-K cutoff |
 | `--top-p <float>` | `0.95` | Nucleus sampling probability |

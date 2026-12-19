@@ -41,7 +41,7 @@ flowchart LR
 Rather than requiring `glslang`, `nvcc`, or C++ build toolchains at runtime, `hc4x` emits SPIR-V 1.6 bytecode directly in pure Rust (`native/core/src/vulkan_fast/coopmat.rs` + WGSL/naga pipelines in `shaders.rs`/`shaders_ops.rs`):
 
 - **Autoregressive Decode (`M = 1`):** Activations are dynamically quantized on-GPU to `Q8_1` (`quantize_q8_1`), then multiplied against packed `Q4_K` / `Q6_K` / `Q8_0` / `Q4_0` weights using 1-instruction `OpSDot` (`dp4a`) integer inner products — reaching up to `189.8 GB/s` on `Q4_K` (`3.07x` faster than `F16` on Tesla T4).
-- **Attention & Norms:** `gqa_decode_attn` uses coalesced warp-per-token `K`/`V` reads (with optional `F16` KV-cache) and single-barrier warp reduction; `rms_norm` / `residual_rms_norm` vectorize `vec4<f32>` loads with `subgroupAdd`.
+- **Attention & Norms:** `gqa_decode_attn` uses coalesced warp-per-token `K`/`V` reads with optional packed `F16` or `BF16` KV caches, plus a single-barrier warp reduction; `rms_norm` / `residual_rms_norm` vectorize `vec4<f32>` loads with `subgroupAdd`.
 - **Prompt Prefill (`M >= 16`):** When `VK_KHR_cooperative_matrix` (`16x16x16` FP16->FP32) is present, `coopmat_gemm_q4k` loads packed `Q4_K` super-blocks straight from VRAM, unpacks in registers into padded shared memory `sh_b`, and feeds Tensor Cores directly without allocating an intermediate F16 weight buffer in VRAM (5.1x faster Prefill on Tesla T4).
 
 ---
@@ -58,8 +58,8 @@ Heterogeneous workstations (fast dGPU + slower iGPU + Host CPU) break naive equa
 
 ## 5. One C99 ABI Powering CLI, Rust, Java 25, and Python
 
-`native/ffi` (`hc4x-ffi`) exposes **116 panic-guarded C99 functions** and **13 structs** in `native/include/hc4x.h`:
+`native/ffi` (`hc4x-ffi`) exposes **119 panic-guarded C99 functions** and **13 structs** in `native/include/hc4x.h`:
 
 - **`hc4rs` / `hc4x-llm` / `hc4x`**: Native safe Rust crates & standalone executable — zero JVM or Python needed.
 - **`hc4j` (Java 25)**: Strictly `java.base`-only JPMS module binding `hc4x-ffi` directly via Java 25 Panama Foreign Function & Memory (`MemorySegment`, `Arena`, `NativeCleaner`).
-- **`hc4py` (Python 3.10+)**: Thin `ctypes` wrapper binding all 116 prototypes with zero-copy NumPy pointer interop.
+- **`hc4py` (Python 3.10+)**: Thin `ctypes` wrapper binding all 119 prototypes with zero-copy NumPy pointer interop.
