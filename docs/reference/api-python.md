@@ -1,6 +1,6 @@
 # Python API Reference (`hc4py`)
 
-Zero-required-dependency Python `3.10+` SDK wrapping all 116 C-ABI exports of `native/include/hc4x.h` via `ctypes.CDLL`, with optional `numpy>=1.24` zero-copy pointer integration (`sdks/python/hc4py/`).
+Zero-required-dependency Python `3.10+` SDK wrapping all 120 C-ABI exports of `native/include/hc4x.h` via `ctypes.CDLL`, with optional `numpy>=1.24` zero-copy pointer integration (`sdks/python/hc4py/`).
 
 ---
 

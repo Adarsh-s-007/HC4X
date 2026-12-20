@@ -2,6 +2,8 @@
 //! inspection, fused GEMM+bias+activation, Split-KV decode attention,
 //! lossless online-softmax Split-KV merging, and multi-threaded SIMD CPU-in-Place kernels.
 
+use hc4rs::collective::backend::{ExternalHandleKind, SpirvParamMode};
+use hc4rs::collective::byok::ClusterKernel;
 use hc4rs::collective::{
     self, cpu_gemm_f32, cpu_gemm_f32_f16, cpu_mlp_slice_f32, cpu_split_kv_attn_f32, merge_split_kv_f32,
 };
@@ -563,6 +565,225 @@ pub unsafe extern "C" fn hc4j_cpu_mlp_slice_f32(
             units as usize,
             act_code,
         )
+    })
+}
+
+/// Descriptor for a polymorphic BYOK compute kernel (`#[repr(C)]`, 112 B on 64-bit).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PolymorphicKernelDescC {
+    pub ptx_ptr: *const u8,
+    pub ptx_len: usize,
+    pub ptx_entry_ptr: *const u8,
+    pub ptx_entry_len: usize,
+    pub spv_ptr: *const u32,
+    pub spv_word_count: usize,
+    pub spv_entry_ptr: *const u8,
+    pub spv_entry_len: usize,
+    pub wgsl_ptr: *const u8,
+    pub wgsl_len: usize,
+    pub wgsl_entry_ptr: *const u8,
+    pub wgsl_entry_len: usize,
+    pub spv_param_mode: u32,
+    pub cuda_block_x: u32,
+    pub cuda_block_y: u32,
+    pub cuda_block_z: u32,
+}
+
+unsafe fn utf8_from_raw(ptr: *const u8, len: usize, label: &'static str) -> hc4rs::Hc4jResult<&'static str> {
+    if ptr.is_null() {
+        return Err(Hc4jError::InvalidParam(label));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    std::str::from_utf8(bytes).map_err(|_| Hc4jError::InvalidParam(label))
+}
+
+/// # Safety
+/// Pointer arguments must be valid for their declared lengths.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hc4j_collective_dispatch_wgsl(
+    handle: u64,
+    rank: u32,
+    wgsl_ptr: *const u8,
+    wgsl_len: usize,
+    entry_ptr: *const u8,
+    entry_len: usize,
+    bufs_ptr: *const u64,
+    buf_count: u32,
+    params_ptr: *const u8,
+    params_len: usize,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+) -> i32 {
+    ffi_guard("hc4j_collective_dispatch_wgsl", || {
+        if bufs_ptr.is_null() || buf_count == 0 {
+            return Err(Hc4jError::InvalidParam("buffers must be non-null and non-empty"));
+        }
+        let wgsl = unsafe { utf8_from_raw(wgsl_ptr, wgsl_len, "invalid WGSL UTF-8") }?;
+        let entry = unsafe { utf8_from_raw(entry_ptr, entry_len, "invalid entry point UTF-8") }?;
+        let bufs = unsafe { std::slice::from_raw_parts(bufs_ptr, buf_count as usize) };
+        let params = if params_ptr.is_null() || params_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(params_ptr, params_len) }
+        };
+        collective::with_backend(handle, |b| {
+            b.dispatch_custom_wgsl(rank as usize, wgsl, entry, bufs, params, [gx, gy, gz])
+        })
+    })
+}
+
+/// # Safety
+/// Pointer arguments must be valid for their declared lengths.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hc4j_collective_dispatch_spirv(
+    handle: u64,
+    rank: u32,
+    spv_ptr: *const u32,
+    spv_word_count: usize,
+    entry_ptr: *const u8,
+    entry_len: usize,
+    bufs_ptr: *const u64,
+    buf_count: u32,
+    params_ptr: *const u8,
+    params_len: usize,
+    param_mode: u32,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+) -> i32 {
+    ffi_guard("hc4j_collective_dispatch_spirv", || {
+        if spv_ptr.is_null() || spv_word_count == 0 {
+            return Err(Hc4jError::InvalidParam("SPIR-V words must be non-null and non-empty"));
+        }
+        if bufs_ptr.is_null() || buf_count == 0 {
+            return Err(Hc4jError::InvalidParam("buffers must be non-null and non-empty"));
+        }
+        let words = unsafe { std::slice::from_raw_parts(spv_ptr, spv_word_count) };
+        let entry = unsafe { utf8_from_raw(entry_ptr, entry_len, "invalid entry point UTF-8") }?;
+        let bufs = unsafe { std::slice::from_raw_parts(bufs_ptr, buf_count as usize) };
+        let params = if params_ptr.is_null() || params_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(params_ptr, params_len) }
+        };
+        let mode = SpirvParamMode::from_code(param_mode)?;
+        collective::with_backend(handle, |b| {
+            b.dispatch_custom_spirv(rank as usize, words, entry, bufs, params, mode, [gx, gy, gz])
+        })
+    })
+}
+
+/// # Safety
+/// `desc`, `bufs_ptr`, and optional `params_ptr`/`out_target_used` must be valid.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hc4j_collective_execute_kernel(
+    handle: u64,
+    rank: u32,
+    desc: *const PolymorphicKernelDescC,
+    bufs_ptr: *const u64,
+    buf_count: u32,
+    params_ptr: *const u8,
+    params_len: usize,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    out_target_used: *mut u32,
+) -> i32 {
+    ffi_guard("hc4j_collective_execute_kernel", || {
+        if desc.is_null() {
+            return Err(Hc4jError::InvalidParam("null PolymorphicKernelDescC pointer"));
+        }
+        if bufs_ptr.is_null() || buf_count == 0 {
+            return Err(Hc4jError::InvalidParam("buffers must be non-null and non-empty"));
+        }
+        let d = unsafe { &*desc };
+        let mut builder = ClusterKernel::builder("byok_ffi");
+        if d.cuda_block_x > 0 || d.cuda_block_y > 0 || d.cuda_block_z > 0 {
+            builder = builder.cuda_block_dim(d.cuda_block_x, d.cuda_block_y, d.cuda_block_z);
+        }
+        if !d.ptx_ptr.is_null() && d.ptx_len > 0 {
+            let ptx = unsafe { utf8_from_raw(d.ptx_ptr, d.ptx_len, "invalid PTX UTF-8") }?;
+            let entry =
+                unsafe { utf8_from_raw(d.ptx_entry_ptr, d.ptx_entry_len, "invalid PTX entry UTF-8") }?;
+            builder = builder.on_nvidia_ptx(ptx, entry);
+        }
+        if !d.spv_ptr.is_null() && d.spv_word_count > 0 {
+            let words = unsafe { std::slice::from_raw_parts(d.spv_ptr, d.spv_word_count) };
+            let entry =
+                unsafe { utf8_from_raw(d.spv_entry_ptr, d.spv_entry_len, "invalid SPIR-V entry UTF-8") }?;
+            let mode = SpirvParamMode::from_code(d.spv_param_mode)?;
+            builder = builder.on_vulkan_spirv(words.to_vec(), entry, mode);
+        }
+        if !d.wgsl_ptr.is_null() && d.wgsl_len > 0 {
+            let wgsl = unsafe { utf8_from_raw(d.wgsl_ptr, d.wgsl_len, "invalid WGSL UTF-8") }?;
+            let entry =
+                unsafe { utf8_from_raw(d.wgsl_entry_ptr, d.wgsl_entry_len, "invalid WGSL entry UTF-8") }?;
+            builder = builder.fallback_wgsl(wgsl, entry);
+        }
+        let kernel = builder.build()?;
+        let bufs = unsafe { std::slice::from_raw_parts(bufs_ptr, buf_count as usize) };
+        let params = if params_ptr.is_null() || params_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(params_ptr, params_len) }
+        };
+        let target = collective::with_backend(handle, |b| {
+            collective::byok::execute_kernel_on_backend(
+                b,
+                rank as usize,
+                &kernel,
+                bufs,
+                params,
+                [gx, gy, gz],
+            )
+        })?;
+        if !out_target_used.is_null() {
+            unsafe { out_target_used.write_unaligned(target as u32) };
+        }
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Output pointers must be valid writable storage; ownership of the exported OS handle
+/// is transferred to the caller on `HC4J_SUCCESS`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc4j_collective_export_buffer_handle(
+    handle: u64,
+    buf_id: u64,
+    preferred_kind: u32,
+    out_kind: *mut u32,
+    out_raw_handle: *mut u64,
+    out_alloc_size: *mut u64,
+    out_dedicated: *mut u32,
+) -> i32 {
+    ffi_guard("hc4j_collective_export_buffer_handle", || {
+        if out_kind.is_null()
+            || out_raw_handle.is_null()
+            || out_alloc_size.is_null()
+            || out_dedicated.is_null()
+        {
+            return Err(Hc4jError::InvalidParam("null output pointer"));
+        }
+        let preferred = ExternalHandleKind::from_code(preferred_kind)?;
+        let exported =
+            collective::with_backend(handle, |b| b.export_buffer_handle(buf_id, preferred))?;
+        let kind = exported.kind as u32;
+        let alloc_size = exported.alloc_size;
+        let dedicated = u32::from(exported.dedicated);
+        let raw = exported.into_raw();
+        unsafe {
+            out_kind.write_unaligned(kind);
+            out_raw_handle.write_unaligned(raw);
+            out_alloc_size.write_unaligned(alloc_size);
+            out_dedicated.write_unaligned(dedicated);
+        }
+        Ok(())
     })
 }
 

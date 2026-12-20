@@ -64,6 +64,24 @@ public final class Collective implements AutoCloseable {
             JAVA_INT.withName("internal_transport"),
             JAVA_INT.withName("member_count"));
 
+    static final StructLayout POLYMORPHIC_KERNEL_DESC_LAYOUT = MemoryLayout.structLayout(
+            ValueLayout.ADDRESS.withName("ptx_ptr"),
+            JAVA_LONG.withName("ptx_len"),
+            ValueLayout.ADDRESS.withName("ptx_entry_ptr"),
+            JAVA_LONG.withName("ptx_entry_len"),
+            ValueLayout.ADDRESS.withName("spv_ptr"),
+            JAVA_LONG.withName("spv_word_count"),
+            ValueLayout.ADDRESS.withName("spv_entry_ptr"),
+            JAVA_LONG.withName("spv_entry_len"),
+            ValueLayout.ADDRESS.withName("wgsl_ptr"),
+            JAVA_LONG.withName("wgsl_len"),
+            ValueLayout.ADDRESS.withName("wgsl_entry_ptr"),
+            JAVA_LONG.withName("wgsl_entry_len"),
+            JAVA_INT.withName("spv_param_mode"),
+            JAVA_INT.withName("cuda_block_x"),
+            JAVA_INT.withName("cuda_block_y"),
+            JAVA_INT.withName("cuda_block_z"));
+
     private static final int NAME_CAPACITY = 256;
 
     private static final class CleanupAction implements Runnable {
@@ -677,6 +695,157 @@ public final class Collective implements AutoCloseable {
             throw new IllegalArgumentException("elemMul buffer capacity smaller than count=" + count);
         }
         NativeEngine.elemMul(handle, rank, a.handleUnsafe(), b.handleUnsafe(), out.handleUnsafe(), count);
+    }
+
+    /**
+     * Dispatches a custom WGSL compute shader directly on {@link CollectiveBuffer}s in VRAM.
+     *
+     * @param rank target rank executing the shader
+     * @param wgslSource WGSL shader source text
+     * @param entryPoint compute entry point name
+     * @param buffers storage buffers bound at {@code @binding(0..buffers.size())}
+     * @param params optional uniform bytes bound at {@code @binding(buffers.size())} (may be {@code null})
+     * @param gridX workgroup grid X dimension
+     * @param gridY workgroup grid Y dimension
+     * @param gridZ workgroup grid Z dimension
+     */
+    public void dispatchWgsl(int rank, String wgslSource, String entryPoint, List<CollectiveBuffer> buffers,
+                             byte[] params, int gridX, int gridY, int gridZ) {
+        ensureOpen();
+        checkRank(rank);
+        Objects.requireNonNull(wgslSource, "wgslSource must not be null");
+        Objects.requireNonNull(entryPoint, "entryPoint must not be null");
+        long[] bufIds = validateCustomBuffers(rank, buffers);
+        byte[] wgslBytes = wgslSource.getBytes(StandardCharsets.UTF_8);
+        byte[] entryBytes = entryPoint.getBytes(StandardCharsets.UTF_8);
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment wgslSeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, wgslBytes);
+            MemorySegment entrySeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, entryBytes);
+            MemorySegment bufSeg = arena.allocateFrom(JAVA_LONG, bufIds);
+            MemorySegment paramSeg = (params == null || params.length == 0)
+                    ? MemorySegment.NULL
+                    : arena.allocateFrom(ValueLayout.JAVA_BYTE, params);
+            long paramLen = params == null ? 0L : params.length;
+            NativeEngine.dispatchWgsl(handle, rank, wgslSeg, wgslBytes.length, entrySeg, entryBytes.length,
+                    bufSeg, bufIds.length, paramSeg, paramLen, gridX, gridY, gridZ);
+        }
+    }
+
+    /**
+     * Dispatches a raw SPIR-V compute shader directly on {@link CollectiveBuffer}s in VRAM.
+     *
+     * @param rank target rank executing the shader
+     * @param spirvWords raw 32-bit SPIR-V words
+     * @param entryPoint compute entry point name
+     * @param buffers storage buffers bound at {@code @binding(0..buffers.size())}
+     * @param params optional parameter bytes (may be {@code null})
+     * @param paramMode uniform binding or push constants convention
+     * @param gridX workgroup grid X dimension
+     * @param gridY workgroup grid Y dimension
+     * @param gridZ workgroup grid Z dimension
+     */
+    public void dispatchSpirv(int rank, int[] spirvWords, String entryPoint, List<CollectiveBuffer> buffers,
+                              byte[] params, SpirvParamMode paramMode, int gridX, int gridY, int gridZ) {
+        ensureOpen();
+        checkRank(rank);
+        Objects.requireNonNull(spirvWords, "spirvWords must not be null");
+        Objects.requireNonNull(entryPoint, "entryPoint must not be null");
+        Objects.requireNonNull(paramMode, "paramMode must not be null");
+        long[] bufIds = validateCustomBuffers(rank, buffers);
+        byte[] entryBytes = entryPoint.getBytes(StandardCharsets.UTF_8);
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment spvSeg = arena.allocateFrom(JAVA_INT, spirvWords);
+            MemorySegment entrySeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, entryBytes);
+            MemorySegment bufSeg = arena.allocateFrom(JAVA_LONG, bufIds);
+            MemorySegment paramSeg = (params == null || params.length == 0)
+                    ? MemorySegment.NULL
+                    : arena.allocateFrom(ValueLayout.JAVA_BYTE, params);
+            long paramLen = params == null ? 0L : params.length;
+            NativeEngine.dispatchSpirv(handle, rank, spvSeg, spirvWords.length, entrySeg, entryBytes.length,
+                    bufSeg, bufIds.length, paramSeg, paramLen, paramMode.code(), gridX, gridY, gridZ);
+        }
+    }
+
+    /**
+     * Executes a polymorphic {@link ClusterKernel} on {@code rank}, automatically choosing
+     * CUDA PTX (zero-copy via external memory export), raw Vulkan SPIR-V, or portable WGSL.
+     *
+     * @param rank target rank executing the kernel
+     * @param kernel polymorphic kernel bundle
+     * @param buffers storage buffers residing on {@code rank}
+     * @param params optional parameter bytes (may be {@code null})
+     * @param gridX workgroup/block grid X dimension
+     * @param gridY workgroup/block grid Y dimension
+     * @param gridZ workgroup/block grid Z dimension
+     * @return the {@link KernelTarget} actually executed on {@code rank}
+     */
+    public KernelTarget executeKernel(int rank, ClusterKernel kernel, List<CollectiveBuffer> buffers,
+                                      byte[] params, int gridX, int gridY, int gridZ) {
+        ensureOpen();
+        checkRank(rank);
+        Objects.requireNonNull(kernel, "kernel must not be null");
+        long[] bufIds = validateCustomBuffers(rank, buffers);
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment desc = arena.allocate(POLYMORPHIC_KERNEL_DESC_LAYOUT);
+            desc.fill((byte) 0);
+            if (kernel.ptxSource() != null) {
+                byte[] ptx = kernel.ptxSource().getBytes(StandardCharsets.UTF_8);
+                byte[] ent = kernel.ptxEntry().getBytes(StandardCharsets.UTF_8);
+                desc.set(ValueLayout.ADDRESS, 0, arena.allocateFrom(ValueLayout.JAVA_BYTE, ptx));
+                desc.set(JAVA_LONG, 8, ptx.length);
+                desc.set(ValueLayout.ADDRESS, 16, arena.allocateFrom(ValueLayout.JAVA_BYTE, ent));
+                desc.set(JAVA_LONG, 24, ent.length);
+            }
+            int[] spv = kernel.spirvWords();
+            if (spv != null) {
+                byte[] ent = kernel.spirvEntry().getBytes(StandardCharsets.UTF_8);
+                desc.set(ValueLayout.ADDRESS, 32, arena.allocateFrom(JAVA_INT, spv));
+                desc.set(JAVA_LONG, 40, spv.length);
+                desc.set(ValueLayout.ADDRESS, 48, arena.allocateFrom(ValueLayout.JAVA_BYTE, ent));
+                desc.set(JAVA_LONG, 56, ent.length);
+            }
+            if (kernel.wgslSource() != null) {
+                byte[] wgsl = kernel.wgslSource().getBytes(StandardCharsets.UTF_8);
+                byte[] ent = kernel.wgslEntry().getBytes(StandardCharsets.UTF_8);
+                desc.set(ValueLayout.ADDRESS, 64, arena.allocateFrom(ValueLayout.JAVA_BYTE, wgsl));
+                desc.set(JAVA_LONG, 72, wgsl.length);
+                desc.set(ValueLayout.ADDRESS, 80, arena.allocateFrom(ValueLayout.JAVA_BYTE, ent));
+                desc.set(JAVA_LONG, 88, ent.length);
+            }
+            desc.set(JAVA_INT, 96, kernel.spirvParamMode().code());
+            desc.set(JAVA_INT, 100, kernel.cudaBlockX());
+            desc.set(JAVA_INT, 104, kernel.cudaBlockY());
+            desc.set(JAVA_INT, 108, kernel.cudaBlockZ());
+
+            MemorySegment bufSeg = arena.allocateFrom(JAVA_LONG, bufIds);
+            MemorySegment paramSeg = (params == null || params.length == 0)
+                    ? MemorySegment.NULL
+                    : arena.allocateFrom(ValueLayout.JAVA_BYTE, params);
+            long paramLen = params == null ? 0L : params.length;
+            int code = NativeEngine.executeKernel(handle, rank, desc, bufSeg, bufIds.length,
+                    paramSeg, paramLen, gridX, gridY, gridZ);
+            return KernelTarget.fromCode(code);
+        }
+    }
+
+    private long[] validateCustomBuffers(int rank, List<CollectiveBuffer> buffers) {
+        Objects.requireNonNull(buffers, "buffers must not be null");
+        if (buffers.isEmpty()) {
+            throw new IllegalArgumentException("buffers must not be empty");
+        }
+        long[] ids = new long[buffers.size()];
+        for (int i = 0; i < buffers.size(); i++) {
+            CollectiveBuffer b = Objects.requireNonNull(buffers.get(i), "buffer at index " + i + " must not be null");
+            b.ensureOpen();
+            if (b.collective() != this) {
+                throw new IllegalArgumentException("buffer at index " + i + " does not belong to this collective");
+            }
+            if (b.rank() != rank) {
+                throw new IllegalArgumentException("buffer at index " + i + " does not reside on rank " + rank);
+            }
+            ids[i] = b.handleUnsafe();
+        }
+        return ids;
     }
 
     @Override

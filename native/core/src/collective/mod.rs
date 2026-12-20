@@ -2,13 +2,16 @@
 pub mod vulkan;
 
 pub mod backend;
+pub mod byok;
 pub mod cpu_kernels;
+pub mod cuda_plugin;
 pub mod distributed;
 pub mod planner;
 pub mod topology_cache;
 pub mod wgpu_backend;
 
 pub use backend::*;
+pub use byok::*;
 pub use cpu_kernels::*;
 pub use distributed::*;
 pub use planner::*;

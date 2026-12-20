@@ -58,8 +58,8 @@ Heterogeneous workstations (fast dGPU + slower iGPU + Host CPU) break naive equa
 
 ## 5. One C99 ABI Powering CLI, Rust, Java 25, and Python
 
-`native/ffi` (`hc4x-ffi`) exposes **116 panic-guarded C99 functions** and **13 structs** in `native/include/hc4x.h`:
+`native/ffi` (`hc4x-ffi`) exposes **120 panic-guarded C99 functions** and **14 structs** in `native/include/hc4x.h`:
 
 - **`hc4rs` / `hc4x-llm` / `hc4x`**: Native safe Rust crates & standalone executable — zero JVM or Python needed.
 - **`hc4j` (Java 25)**: Strictly `java.base`-only JPMS module binding `hc4x-ffi` directly via Java 25 Panama Foreign Function & Memory (`MemorySegment`, `Arena`, `NativeCleaner`).
-- **`hc4py` (Python 3.10+)**: Thin `ctypes` wrapper binding all 116 prototypes with zero-copy NumPy pointer interop.
+- **`hc4py` (Python 3.10+)**: Thin `ctypes` wrapper binding all 120 prototypes with zero-copy NumPy pointer interop.

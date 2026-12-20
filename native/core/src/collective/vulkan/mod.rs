@@ -4,6 +4,7 @@
 //! using Vulkan 1.2 Timeline Semaphores, Windows `OPAQUE_WIN32` / `VK_EXT_external_memory_host`,
 //! and Linux `dma_buf`.
 
+pub(crate) mod custom;
 pub(crate) mod device;
 pub(crate) mod pipeline;
 pub(crate) mod profile;
@@ -17,10 +18,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ash::vk;
 
 use crate::collective::backend::{
-    CollectiveBackend, DeviceProfileC, LinkInfo, fold_groups_2d, linear_trans_b_weight_bytes,
+    CollectiveBackend, DeviceProfileC, ExportedMemoryHandle, ExternalHandleKind, LinkInfo,
+    SpirvParamMode, fold_groups_2d, linear_trans_b_weight_bytes,
 };
 use crate::collective::planner::{detect_islands, solve_optimal_ring, IslandInfo};
-use crate::collective::vulkan::device::{BufMem, GpuNode, alloc_device_local_concurrent, alloc_staging, build_node, create_instance, destroy_buf, device_name, device_type_str, enum_physical_devices, one_shot_submit};
+use crate::collective::vulkan::custom::{CustomPipelineCache, compile_custom_wgsl_to_spv};
+use crate::collective::vulkan::device::{BufMem, GpuNode, alloc_device_local_exportable, alloc_staging, build_node, create_instance, destroy_buf, device_name, device_type_str, enum_physical_devices, one_shot_submit};
 use crate::collective::vulkan::pipeline::{RankComputePipelines, ReducePipeline};
 use crate::collective::vulkan::ring::execute_allreduce;
 use crate::collective::vulkan::topology::{TopoGraph, build_topology_and_profiles};
@@ -46,6 +49,7 @@ pub struct VulkanP2pBackend {
     instance: ash::Instance,
     nodes: Vec<GpuNode>,
     rank_pipelines: Vec<Mutex<RankComputePipelines>>,
+    custom_pipelines: Vec<Mutex<CustomPipelineCache>>,
     edge_channels: Mutex<EdgeChannelCache>,
     graph: TopoGraph,
     profiles: Vec<DeviceProfileC>,
@@ -94,8 +98,10 @@ impl VulkanP2pBackend {
         let islands = detect_islands(nodes.len(), &profiles, &graph.links);
 
         let mut rank_pipelines = Vec::with_capacity(ranks as usize);
+        let mut custom_pipelines = Vec::with_capacity(ranks as usize);
         for node in &nodes {
             rank_pipelines.push(Mutex::new(RankComputePipelines::new(node)?));
+            custom_pipelines.push(Mutex::new(CustomPipelineCache::new()));
         }
 
         // Output clean [HC4J] log messages matching HC4J style
@@ -188,6 +194,7 @@ impl VulkanP2pBackend {
             instance,
             nodes,
             rank_pipelines,
+            custom_pipelines,
             edge_channels: Mutex::new(EdgeChannelCache::new()),
             graph,
             profiles,
@@ -233,7 +240,7 @@ impl CollectiveBackend for VulkanP2pBackend {
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
 
-        let buf = alloc_device_local_concurrent(node, size, usage)?;
+        let buf = alloc_device_local_exportable(node, size, usage)?;
         let id = self.next_buffer_id.fetch_add(1, Ordering::Relaxed);
 
         let mut map = self.buffers.lock().unwrap();
@@ -809,6 +816,229 @@ impl CollectiveBackend for VulkanP2pBackend {
     fn islands(&self) -> &[IslandInfo] {
         &self.islands
     }
+
+    fn device_supports_external_export(&self, rank: usize) -> bool {
+        self.nodes
+            .get(rank)
+            .is_some_and(|n| !n.export_handle_types.is_empty())
+    }
+
+    fn export_buffer_handle(
+        &self,
+        buffer_id: u64,
+        preferred: Option<ExternalHandleKind>,
+    ) -> Hc4jResult<ExportedMemoryHandle> {
+        let (rank, buf, elements) = {
+            let map = self.buffers.lock().unwrap();
+            map.get(&buffer_id)
+                .copied()
+                .ok_or(Hc4jError::InvalidParam("invalid collective buffer id"))?
+        };
+        let node = &self.nodes[rank];
+        if buf.exportable_types.is_empty() {
+            return Err(Hc4jError::Unsupported(
+                "buffer memory was not allocated with external export flags",
+            ));
+        }
+        let logical_bytes = (elements as u64) * 4;
+
+        #[cfg(target_os = "linux")]
+        {
+            let chosen = match preferred {
+                Some(ExternalHandleKind::OpaqueFd) => {
+                    if buf
+                        .exportable_types
+                        .contains(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
+                    {
+                        (
+                            ExternalHandleKind::OpaqueFd,
+                            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
+                        )
+                    } else {
+                        return Err(Hc4jError::Unsupported(
+                            "buffer does not support OPAQUE_FD export",
+                        ));
+                    }
+                }
+                Some(ExternalHandleKind::DmaBufFd) => {
+                    if buf
+                        .exportable_types
+                        .contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                    {
+                        (
+                            ExternalHandleKind::DmaBufFd,
+                            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                        )
+                    } else {
+                        return Err(Hc4jError::Unsupported(
+                            "buffer does not support DMA_BUF_EXT export",
+                        ));
+                    }
+                }
+                Some(ExternalHandleKind::OpaqueWin32) => {
+                    return Err(Hc4jError::Unsupported(
+                        "OPAQUE_WIN32 export is only available on Windows",
+                    ));
+                }
+                None => {
+                    if buf
+                        .exportable_types
+                        .contains(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
+                    {
+                        (
+                            ExternalHandleKind::OpaqueFd,
+                            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
+                        )
+                    } else if buf
+                        .exportable_types
+                        .contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                    {
+                        (
+                            ExternalHandleKind::DmaBufFd,
+                            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                        )
+                    } else {
+                        return Err(Hc4jError::Unsupported(
+                            "no supported Linux external memory handle type on buffer",
+                        ));
+                    }
+                }
+            };
+            let fd_fn = node.fd_fn.as_ref().ok_or(Hc4jError::Unsupported(
+                "VK_KHR_external_memory_fd not loaded on this rank",
+            ))?;
+            let get_info = vk::MemoryGetFdInfoKHR::default()
+                .memory(buf.memory)
+                .handle_type(chosen.1);
+            let fd = unsafe { fd_fn.get_memory_fd(&get_info) }
+                .map_err(|e| Hc4jError::Device(format!("vkGetMemoryFdKHR failed: {e}")))?;
+            if fd < 0 {
+                return Err(Hc4jError::Device(
+                    "vkGetMemoryFdKHR returned negative fd".to_string(),
+                ));
+            }
+            Ok(ExportedMemoryHandle::new_owned(
+                chosen.0,
+                fd as u32 as u64,
+                buf.size,
+                logical_bytes,
+                buf.is_dedicated,
+                node.device_uuid,
+                node.props.vendor_id,
+            ))
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            match preferred {
+                None | Some(ExternalHandleKind::OpaqueWin32) => {}
+                Some(ExternalHandleKind::OpaqueFd | ExternalHandleKind::DmaBufFd) => {
+                    return Err(Hc4jError::Unsupported(
+                        "POSIX fd external memory export is only available on Linux",
+                    ));
+                }
+            }
+            if !buf
+                .exportable_types
+                .contains(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32)
+            {
+                return Err(Hc4jError::Unsupported(
+                    "buffer does not support OPAQUE_WIN32 export",
+                ));
+            }
+            let win32_fn = node.win32_fn.as_ref().ok_or(Hc4jError::Unsupported(
+                "VK_KHR_external_memory_win32 not loaded on this rank",
+            ))?;
+            let get_info = vk::MemoryGetWin32HandleInfoKHR::default()
+                .memory(buf.memory)
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+            let handle = unsafe { win32_fn.get_memory_win32_handle(&get_info) }
+                .map_err(|e| Hc4jError::Device(format!("vkGetMemoryWin32HandleKHR failed: {e}")))?;
+            if handle == 0 {
+                return Err(Hc4jError::Device(
+                    "vkGetMemoryWin32HandleKHR returned null handle".to_string(),
+                ));
+            }
+            Ok(ExportedMemoryHandle::new_owned(
+                ExternalHandleKind::OpaqueWin32,
+                handle as u64,
+                buf.size,
+                logical_bytes,
+                buf.is_dedicated,
+                node.device_uuid,
+                node.props.vendor_id,
+            ))
+        }
+    }
+
+    fn dispatch_custom_wgsl(
+        &self,
+        rank: usize,
+        wgsl_source: &str,
+        entry_point: &str,
+        buffers: &[u64],
+        params: &[u8],
+        grid: [u32; 3],
+    ) -> Hc4jResult<()> {
+        let node = self
+            .nodes
+            .get(rank)
+            .ok_or(Hc4jError::InvalidParam("rank out of range"))?;
+        let spv_words =
+            compile_custom_wgsl_to_spv(wgsl_source, entry_point, node.supports_subgroup_arithmetic)?;
+        self.dispatch_custom_spirv(
+            rank,
+            &spv_words,
+            entry_point,
+            buffers,
+            params,
+            SpirvParamMode::UniformBinding,
+            grid,
+        )
+    }
+
+    fn dispatch_custom_spirv(
+        &self,
+        rank: usize,
+        spirv_words: &[u32],
+        entry_point: &str,
+        buffers: &[u64],
+        params: &[u8],
+        param_mode: SpirvParamMode,
+        grid: [u32; 3],
+    ) -> Hc4jResult<()> {
+        let node = self
+            .nodes
+            .get(rank)
+            .ok_or(Hc4jError::InvalidParam("rank out of range"))?;
+        let raw_buffers: Vec<vk::Buffer> = {
+            let map = self.buffers.lock().unwrap();
+            let mut out = Vec::with_capacity(buffers.len());
+            for &id in buffers {
+                let (r, bm, _) = map
+                    .get(&id)
+                    .copied()
+                    .ok_or(Hc4jError::InvalidParam("invalid collective buffer id"))?;
+                if r != rank {
+                    return Err(Hc4jError::InvalidParam(
+                        "custom dispatch buffers must belong to specified rank",
+                    ));
+                }
+                out.push(bm.buffer);
+            }
+            out
+        };
+        let mut cache = self.custom_pipelines[rank].lock().unwrap();
+        cache.dispatch_spirv(
+            node,
+            spirv_words,
+            entry_point,
+            &raw_buffers,
+            params,
+            param_mode,
+            grid,
+        )
+    }
 }
 
 // Fix #8: Clean RAII teardown in exact reverse Vulkan dependency order
@@ -833,6 +1063,10 @@ impl Drop for VulkanP2pBackend {
         }
 
         // 4. Destroy all pipelines, scratch buffers, fences, CBs, and descriptor pools
+        for (i, mutex) in self.custom_pipelines.iter().enumerate() {
+            let mut cache = mutex.lock().unwrap();
+            cache.destroy(&self.nodes[i]);
+        }
         for (i, mutex) in self.rank_pipelines.iter().enumerate() {
             let mut pipes = mutex.lock().unwrap();
             pipes.destroy(&self.nodes[i]);
@@ -2106,5 +2340,130 @@ mod tests {
         }
         let wgpu_b = crate::collective::wgpu_backend::WgpuStagedBackend::create(2).expect("wgpu create");
         verify_collective_rank_primitives(&wgpu_b, "wgpu-staged");
+    }
+
+    #[test]
+    fn test_byok_custom_wgsl_spirv_and_export_vulkan_and_wgpu() {
+        use crate::collective::byok::BYOK_TEST_SAXPY_WGSL;
+
+        let n = 512usize;
+        let alpha = 3.0f32;
+        let a: Vec<f32> = (0..n).map(|i| (i as f32) * 0.5 + 1.0).collect();
+        let b: Vec<f32> = (0..n).map(|i| (i as f32) * 0.25 - 2.0).collect();
+        let mut params = [0u8; 16];
+        params[0..4].copy_from_slice(&alpha.to_le_bytes());
+        params[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+        let grid = [(n as u32).div_ceil(256), 1, 1];
+
+        if let Ok(vk) = VulkanP2pBackend::new(2) {
+            let ba = vk.alloc(0, n as u64).unwrap();
+            let bb = vk.alloc(0, n as u64).unwrap();
+            let bo = vk.alloc(0, n as u64).unwrap();
+            let bo1 = vk.alloc(1, n as u64).unwrap();
+            vk.write(ba, &a).unwrap();
+            vk.write(bb, &b).unwrap();
+
+            // 1. Custom WGSL dispatch on Vulkan P2P
+            vk.dispatch_custom_wgsl(0, BYOK_TEST_SAXPY_WGSL, "main", &[ba, bb, bo], &params, grid)
+                .unwrap();
+            let mut got = vec![0.0f32; n];
+            vk.read(bo, &mut got).unwrap();
+            for i in 0..n {
+                let exp = a[i] * alpha + b[i];
+                assert!((got[i] - exp).abs() <= 1e-5, "vk WGSL mismatch at {i}: got={}, exp={exp}", got[i]);
+            }
+
+            // 2. Raw SPIR-V dispatch compiled from same WGSL via naga
+            let spv = compile_custom_wgsl_to_spv(
+                BYOK_TEST_SAXPY_WGSL,
+                "main",
+                vk.nodes[0].supports_subgroup_arithmetic,
+            )
+            .unwrap();
+            vk.dispatch_custom_spirv(
+                0,
+                &spv,
+                "main",
+                &[ba, bb, bo],
+                &params,
+                SpirvParamMode::UniformBinding,
+                grid,
+            )
+            .unwrap();
+            vk.read(bo, &mut got).unwrap();
+            for i in 0..n {
+                let exp = a[i] * alpha + b[i];
+                assert!((got[i] - exp).abs() <= 1e-5, "vk SPIR-V mismatch at {i}: got={}, exp={exp}", got[i]);
+            }
+
+            // 3. Zero-copy composition with Vulkan P2P AllReduce
+            vk.write(bo1, &b).unwrap();
+            vk.allreduce_sum(&[bo, bo1]).unwrap();
+            let mut red = vec![0.0f32; n];
+            vk.read(bo, &mut red).unwrap();
+            for i in 0..n {
+                let exp = (a[i] * alpha + b[i]) + b[i];
+                assert!((red[i] - exp).abs() <= 1e-4, "vk BYOK+AllReduce mismatch at {i}");
+            }
+
+            // 4. External memory handle export probe (OPAQUE_WIN32 / OPAQUE_FD)
+            if vk.device_supports_external_export(0) {
+                match vk.export_buffer_handle(ba, None) {
+                    Ok(h) => {
+                        eprintln!(
+                            "[HC4J] X2 export probe: kind={:?} alloc_size={} logical={} dedicated={} vendor=0x{:04x}",
+                            h.kind, h.alloc_size, h.logical_bytes, h.dedicated, h.vendor_id
+                        );
+                        assert!(h.alloc_size >= (n * 4) as u64);
+                        assert_ne!(h.raw_handle, 0);
+                        drop(h); // verify clean OS handle close
+                    }
+                    Err(e) => {
+                        eprintln!("[HC4J] X2 export probe returned fallback error: {e}");
+                    }
+                }
+            } else {
+                eprintln!("[HC4J] X2 export probe: rank 0 does not advertise external buffer export");
+            }
+
+            // 5. Reject malformed SPIR-V safely
+            assert!(
+                vk.dispatch_custom_spirv(
+                    0,
+                    &[0xDEAD_BEEF, 0, 0, 0, 0],
+                    "main",
+                    &[ba],
+                    &[],
+                    SpirvParamMode::UniformBinding,
+                    [1, 1, 1],
+                )
+                .is_err()
+            );
+
+            for id in [ba, bb, bo, bo1] {
+                vk.free(id).unwrap();
+            }
+        }
+
+        // Verify wgpu fallback custom WGSL dispatch
+        let wgpu_b = crate::collective::wgpu_backend::WgpuStagedBackend::create(2).expect("wgpu create");
+        let ba = wgpu_b.alloc(0, n as u64).unwrap();
+        let bb = wgpu_b.alloc(0, n as u64).unwrap();
+        let bo = wgpu_b.alloc(0, n as u64).unwrap();
+        wgpu_b.write(ba, &a).unwrap();
+        wgpu_b.write(bb, &b).unwrap();
+        wgpu_b
+            .dispatch_custom_wgsl(0, BYOK_TEST_SAXPY_WGSL, "main", &[ba, bb, bo], &params, grid)
+            .unwrap();
+        let mut got = vec![0.0f32; n];
+        wgpu_b.read(bo, &mut got).unwrap();
+        for i in 0..n {
+            let exp = a[i] * alpha + b[i];
+            assert!((got[i] - exp).abs() <= 1e-5, "wgpu WGSL mismatch at {i}: got={}, exp={exp}", got[i]);
+        }
+        assert!(wgpu_b.export_buffer_handle(ba, None).is_err());
+        for id in [ba, bb, bo] {
+            wgpu_b.free(id).unwrap();
+        }
     }
 }

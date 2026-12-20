@@ -52,12 +52,14 @@ pub(crate) struct ExtSupport {
     pub timeline_semaphore: bool,
 }
 
-/// Holds a VkBuffer + its backing VkDeviceMemory and memory allocation size.
+/// Holds a VkBuffer + its backing VkDeviceMemory, allocation size, and export metadata.
 #[derive(Clone, Copy)]
 pub(crate) struct BufMem {
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub size: vk::DeviceSize,
+    pub exportable_types: vk::ExternalMemoryHandleTypeFlags,
+    pub is_dedicated: bool,
 }
 
 /// A logical GPU node in the collective ring.
@@ -77,9 +79,11 @@ pub(crate) struct GpuNode {
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     #[allow(dead_code)]
     pub driver_uuid: [u8; 16],
-    #[allow(dead_code)]
     pub device_uuid: [u8; 16],
     pub ext: ExtSupport,
+    pub export_handle_types: vk::ExternalMemoryHandleTypeFlags,
+    pub export_requires_dedicated: bool,
+    pub supports_subgroup_arithmetic: bool,
 
     #[cfg(target_os = "linux")]
     pub fd_fn: Option<khr::external_memory_fd::Device>,
@@ -341,10 +345,19 @@ pub(crate) fn build_node(
     let props = unsafe { instance.get_physical_device_properties(phd) };
     let mem_props = unsafe { instance.get_physical_device_memory_properties(phd) };
     let mut id_props = vk::PhysicalDeviceIDProperties::default();
-    let mut props2_id = vk::PhysicalDeviceProperties2::default().push_next(&mut id_props);
+    let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut props2_id = vk::PhysicalDeviceProperties2::default()
+        .push_next(&mut id_props)
+        .push_next(&mut subgroup_props);
     unsafe { instance.get_physical_device_properties2(phd, &mut props2_id) };
     let driver_uuid = id_props.driver_uuid;
     let device_uuid = id_props.device_uuid;
+    let supports_subgroup_arithmetic = subgroup_props
+        .supported_stages
+        .contains(vk::ShaderStageFlags::COMPUTE)
+        && subgroup_props
+            .supported_operations
+            .contains(vk::SubgroupFeatureFlags::ARITHMETIC);
 
     let pool_ci = vk::CommandPoolCreateInfo::default()
         .queue_family_index(qf)
@@ -400,6 +413,59 @@ pub(crate) fn build_node(
         (None, 0)
     };
 
+    // Probe external buffer export capabilities for zero-copy BYOK CUDA/ROCm/DX12 interop.
+    let mut export_handle_types = vk::ExternalMemoryHandleTypeFlags::empty();
+    let mut export_requires_dedicated = false;
+    let probe_usage = vk::BufferUsageFlags::STORAGE_BUFFER
+        | vk::BufferUsageFlags::TRANSFER_SRC
+        | vk::BufferUsageFlags::TRANSFER_DST;
+    let probe_candidates: &[vk::ExternalMemoryHandleTypeFlags] = {
+        #[cfg(target_os = "linux")]
+        {
+            &[
+                vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
+                vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+            ]
+        }
+        #[cfg(target_os = "windows")]
+        {
+            &[vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32]
+        }
+    };
+    for &handle_type in probe_candidates {
+        let enabled = {
+            #[cfg(target_os = "linux")]
+            {
+                (handle_type == vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+                    && ext.external_memory_fd)
+                    || (handle_type == vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT
+                        && ext.external_memory_dma_buf)
+            }
+            #[cfg(target_os = "windows")]
+            {
+                handle_type == vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32
+                    && ext.external_memory_win32
+            }
+        };
+        if !enabled {
+            continue;
+        }
+        let info = vk::PhysicalDeviceExternalBufferInfo::default()
+            .usage(probe_usage)
+            .handle_type(handle_type);
+        let mut out_props = vk::ExternalBufferProperties::default();
+        unsafe {
+            instance.get_physical_device_external_buffer_properties(phd, &info, &mut out_props);
+        }
+        let feats = out_props.external_memory_properties.external_memory_features;
+        if feats.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE) {
+            export_handle_types |= handle_type;
+            if feats.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY) {
+                export_requires_dedicated = true;
+            }
+        }
+    }
+
     Ok(GpuNode {
         idx,
         physical_device: phd,
@@ -416,6 +482,9 @@ pub(crate) fn build_node(
         driver_uuid,
         device_uuid,
         ext,
+        export_handle_types,
+        export_requires_dedicated,
+        supports_subgroup_arithmetic,
         #[cfg(target_os = "linux")]
         fd_fn,
         #[cfg(target_os = "linux")]
@@ -525,7 +594,13 @@ fn alloc_device_local_with_sharing(
         return Err(Hc4jError::Device(format!("bind_buffer_memory failed: {e}")));
     }
 
-    Ok(BufMem { buffer, memory, size: req.size })
+    Ok(BufMem {
+        buffer,
+        memory,
+        size: req.size,
+        exportable_types: vk::ExternalMemoryHandleTypeFlags::empty(),
+        is_dedicated: false,
+    })
 }
 
 pub(crate) fn alloc_device_local(
@@ -547,6 +622,104 @@ pub(crate) fn alloc_device_local_concurrent(
     } else {
         alloc_device_local_with_sharing(node, size, usage, vk::SharingMode::EXCLUSIVE, &[])
     }
+}
+
+/// Allocates a `DEVICE_LOCAL` buffer with OS external-memory export flags when supported
+/// (`OPAQUE_FD` / `DMA_BUF_EXT` on Linux, `OPAQUE_WIN32` on Windows). Falls back transparently
+/// to a standard non-exportable `DEVICE_LOCAL` allocation if the driver rejects export flags.
+pub(crate) fn alloc_device_local_exportable(
+    node: &GpuNode,
+    size: vk::DeviceSize,
+    usage: vk::BufferUsageFlags,
+) -> Hc4jResult<BufMem> {
+    let export_types = node.export_handle_types;
+    if export_types.is_empty() {
+        return alloc_device_local_concurrent(node, size, usage);
+    }
+
+    let try_export = |handle_types: vk::ExternalMemoryHandleTypeFlags| -> Hc4jResult<BufMem> {
+        let mut ext_buf_ci =
+            vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_types);
+        let qfs = [node.queue_family, node.send_queue_family];
+        let mut buf_ci = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage)
+            .push_next(&mut ext_buf_ci);
+        buf_ci = if node.send_queue_family != node.queue_family {
+            buf_ci
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&qfs)
+        } else {
+            buf_ci.sharing_mode(vk::SharingMode::EXCLUSIVE)
+        };
+
+        let buffer = unsafe { node.device.create_buffer(&buf_ci, None) }
+            .map_err(|e| Hc4jError::Device(format!("create_buffer(export) failed: {e}")))?;
+        let req = unsafe { node.device.get_buffer_memory_requirements(buffer) };
+        let mti = find_mem_type(
+            &node.mem_props,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .ok_or_else(|| {
+            unsafe { node.device.destroy_buffer(buffer, None) };
+            Hc4jError::OutOfMemory
+        })?;
+
+        let want_dedicated = node.export_requires_dedicated
+            || handle_types.intersects(
+                vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+                    | vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32,
+            );
+        let mut export_ai = vk::ExportMemoryAllocateInfo::default().handle_types(handle_types);
+        let mut dedicated_ai = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+        let mut alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mti)
+            .push_next(&mut export_ai);
+        if want_dedicated {
+            alloc = alloc.push_next(&mut dedicated_ai);
+        }
+
+        let memory = match unsafe { node.device.allocate_memory(&alloc, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { node.device.destroy_buffer(buffer, None) };
+                return Err(Hc4jError::Device(format!("allocate_memory(export) failed: {e}")));
+            }
+        };
+        if let Err(e) = unsafe { node.device.bind_buffer_memory(buffer, memory, 0) } {
+            unsafe {
+                node.device.destroy_buffer(buffer, None);
+                node.device.free_memory(memory, None);
+            }
+            return Err(Hc4jError::Device(format!("bind_buffer_memory(export) failed: {e}")));
+        }
+
+        Ok(BufMem {
+            buffer,
+            memory,
+            size: req.size,
+            exportable_types: handle_types,
+            is_dedicated: want_dedicated,
+        })
+    };
+
+    if let Ok(bm) = try_export(export_types) {
+        return Ok(bm);
+    }
+    // Some Linux drivers (e.g. Lavapipe / older Mesa) reject combined OPAQUE_FD | DMA_BUF_EXT;
+    // retry with primary OPAQUE_FD alone before falling back to non-exportable VRAM.
+    #[cfg(target_os = "linux")]
+    {
+        if export_types.contains(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
+            && export_types != vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+            && let Ok(bm) = try_export(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
+        {
+            return Ok(bm);
+        }
+    }
+    alloc_device_local_concurrent(node, size, usage)
 }
 
 pub(crate) fn alloc_staging(
@@ -585,7 +758,13 @@ pub(crate) fn alloc_staging(
         return Err(Hc4jError::Device(format!("bind_buffer_memory (staging) failed: {e}")));
     }
 
-    Ok(BufMem { buffer, memory, size: req.size })
+    Ok(BufMem {
+        buffer,
+        memory,
+        size: req.size,
+        exportable_types: vk::ExternalMemoryHandleTypeFlags::empty(),
+        is_dedicated: false,
+    })
 }
 
 pub(crate) fn destroy_buf(node: &GpuNode, buf: &BufMem) {

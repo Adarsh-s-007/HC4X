@@ -1,6 +1,6 @@
 # `hc4x` System Architecture
 
-`hc4x` centralizes GPU memory management, WGSL/SPIR-V kernels, bare-metal Vulkan inference (`vulkan_fast`), Vulkan P2P collectives, exact heterogeneous scheduling, and native LLM inference inside a **4-crate Rust workspace** (`native/`), exposed through a panic-guarded C99 ABI (`native/include/hc4x.h`, 116 functions, 13 structs).
+`hc4x` centralizes GPU memory management, WGSL/SPIR-V kernels, bare-metal Vulkan inference (`vulkan_fast`), Vulkan P2P collectives, exact heterogeneous scheduling, and native LLM inference inside a **4-crate Rust workspace** (`native/`), exposed through a panic-guarded C99 ABI (`native/include/hc4x.h`, 120 functions, 14 structs).
 
 ---
 
@@ -9,7 +9,7 @@
 | Crate | Path | Type & Key Dependencies | Responsibility |
 | :--- | :--- | :--- | :--- |
 | **`hc4rs`** | [`native/core/`](../../native/core/) | Library (`edition = "2024"`, MSRV `1.88`); `wgpu 30.0.0`, `ash 0.38`, `pollster`, `bytemuck`, `naga 30.0.0` | Dual compute runtimes (`wgpu` + bare-metal `vulkan_fast`), 3-tier memory manager, WGSL/SPIR-V kernels, GGUF I/O, Vulkan P2P + `wgpu` collectives, CPU AVX2 kernels, Theorems 1–4 planner, safe Rust SDK |
-| **`hc4x-ffi`** | [`native/ffi/`](../../native/ffi/) | `cdylib` -> `hc4j.dll` / `libhc4j.so` / `libhc4j.dylib` | `ffi_guard`-wrapped `#[unsafe(no_mangle)] extern "C"` surface implementing all 116 exports of `hc4x.h` |
+| **`hc4x-ffi`** | [`native/ffi/`](../../native/ffi/) | `cdylib` -> `hc4j.dll` / `libhc4j.so` / `libhc4j.dylib` | `ffi_guard`-wrapped `#[unsafe(no_mangle)] extern "C"` surface implementing all 120 exports of `hc4x.h` |
 | **`hc4x-llm`** | [`native/llm/`](../../native/llm/) | Library; depends strictly on `hc4rs` | Dual-backend transformer inference (`VulkanFastRunner` + portable `wgpu` `LlmRunner` + `DistributedRuntime`), `Llama`/`Qwen2`/`Qwen3`/`Mistral`/`Gemma`, GGUF & Safetensors loaders, BPE/SentencePiece tokenizers, F16/F32 KV cache, sampler, chat templates |
 | **`hc4x-cli`** | [`native/cli/`](../../native/cli/) | Binary `hc4x`; depends on `hc4rs`, `hc4x-llm` | `info`, `run`, OpenAI HTTP `serve`, `bench` (including `Vulkan-Fast` GEMV & CoopMat rows), and `hf://` OS `curl` downloader |
 
@@ -21,7 +21,7 @@
   - **Rust (`hc4rs`, `hc4x-llm`, `hc4x-cli`):** Native Rust ownership over `Tensor`, `Engine`, `VulkanFastDevice`, `UnifiedLlmRunner`, `Collective`, and `Optimizer`.
   - **Java 25 (`core/` → `hc4j`, JPMS `requires java.base`):** Binds `112/116` C-ABI symbols via static final Panama `MethodHandle`s (`NativeBindings.java`) with 5-stage SHA-256-verified `NativeLoader`, atomic ref-counted `VramHandle`, `GpuScope`, `DistributedExecutor`, `DistributedMlpSession`, and `SplitKvSession`.
 - **Tier 2 (Thin Zero-Logic Wrappers):**
-  - **Python (`sdks/python/` → `hc4py`):** Standard-library `ctypes.CDLL` binding all `116` C symbols and `13` structs with optional zero-copy `numpy` interop.
+  - **Python (`sdks/python/` → `hc4py`):** Standard-library `ctypes.CDLL` binding all `120` C symbols and `14` structs with optional zero-copy `numpy` interop.
   - **Community Bundles:** Path A (native C-ABI: C/C++, Go, TypeScript/Bun, C#, Swift) and Path B (JVM over `hc4j`: Kotlin, Scala, Clojure). See [sdk-authoring-guide.md](../contributing/sdk-authoring-guide.md).
 
 ---

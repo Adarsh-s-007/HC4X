@@ -35,7 +35,7 @@ mod tests {
     use hc4rs::engine::error::{HC4J_ERR_INVALID_PARAM, HC4J_SUCCESS};
     use hc4rs::{AdapterInfoC, DeviceProfileC, EngineStats, LinkInfo, MemStats, TRANSPORT_HOST_STAGED};
 
-    use crate::collective_abi::{IslandHeaderC, hc4j_collective_merge_split_kv_f32};
+    use crate::collective_abi::{IslandHeaderC, PolymorphicKernelDescC, hc4j_collective_merge_split_kv_f32};
     use crate::engine_abi::hc4j_last_error;
     use crate::optimizer_abi::{hc4j_optimizer_plan_roles, hc4j_optimizer_plan_work};
 
@@ -91,6 +91,17 @@ mod tests {
         assert_eq!(size_of::<IslandHeaderC>(), 16);
         assert_eq!(align_of::<IslandHeaderC>(), 4);
         assert_eq!(offset_of!(IslandHeaderC, member_count), 12);
+
+        // PolymorphicKernelDescC: 12 pointers/usizes + 4 u32s = 112 B on 64-bit
+        assert_eq!(size_of::<PolymorphicKernelDescC>(), 112);
+        assert_eq!(align_of::<PolymorphicKernelDescC>(), 8);
+        assert_eq!(offset_of!(PolymorphicKernelDescC, ptx_ptr), 0);
+        assert_eq!(offset_of!(PolymorphicKernelDescC, spv_ptr), 32);
+        assert_eq!(offset_of!(PolymorphicKernelDescC, wgsl_ptr), 64);
+        assert_eq!(offset_of!(PolymorphicKernelDescC, spv_param_mode), 96);
+        assert_eq!(offset_of!(PolymorphicKernelDescC, cuda_block_x), 100);
+        assert_eq!(offset_of!(PolymorphicKernelDescC, cuda_block_y), 104);
+        assert_eq!(offset_of!(PolymorphicKernelDescC, cuda_block_z), 108);
 
         // HostCpuProfileC: 32 B
         assert_eq!(size_of::<HostCpuProfileC>(), 32);

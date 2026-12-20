@@ -1,7 +1,7 @@
 # Copyright 2026 Abhinav Chinnala (chinnala.abhinav5@gmail.com)
 # SPDX-License-Identifier: Apache-2.0
 
-"""Explicit ctypes argtypes/restype bindings for all 116 C-ABI functions in ``native/include/hc4x.h``."""
+"""Explicit ctypes argtypes/restype bindings for all 120 C-ABI functions in ``native/include/hc4x.h``."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from .structs import (
     IslandHeaderC,
     LinkInfo,
     MemStats,
+    PolymorphicKernelDescC,
     RolePlanHeaderC,
     ShardAllocationC,
     SplitKvAssignmentC,
@@ -146,6 +147,26 @@ def bind_all(lib: ctypes.CDLL) -> None:
         ("hc4j_collective_island", [u64, u32, ctypes.POINTER(IslandHeaderC), voidp, u32], i32),
         ("hc4j_collective_merge_split_kv_f32", [u32, u32, u32, voidp, voidp, voidp], i32),
         ("hc4j_collective_elem_mul", [u64, u32, u64, u64, u64, u32], i32),
+        (
+            "hc4j_collective_dispatch_wgsl",
+            [u64, u32, voidp, usz, voidp, usz, voidp, u32, voidp, usz, u32, u32, u32],
+            i32,
+        ),
+        (
+            "hc4j_collective_dispatch_spirv",
+            [u64, u32, voidp, usz, voidp, usz, voidp, u32, voidp, usz, u32, u32, u32, u32],
+            i32,
+        ),
+        (
+            "hc4j_collective_execute_kernel",
+            [u64, u32, ctypes.POINTER(PolymorphicKernelDescC), voidp, u32, voidp, usz, u32, u32, u32, voidp],
+            i32,
+        ),
+        (
+            "hc4j_collective_export_buffer_handle",
+            [u64, u64, u32, voidp, voidp, voidp, voidp],
+            i32,
+        ),
         # 10. Multi-Threaded SIMD CPU-in-Place Kernels (4 symbols)
         ("hc4j_cpu_gemm_f32", [voidp, voidp, voidp, u32, u32, u32, u32], i32),
         ("hc4j_cpu_gemm_f32_f16", [voidp, voidp, voidp, u32, u32, u32, u32], i32),

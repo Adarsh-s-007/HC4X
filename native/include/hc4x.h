@@ -89,6 +89,21 @@ extern "C" {
 #define HC4X_QUANT_Q4_K          2U
 #define HC4X_QUANT_Q6_K          3U
 
+/* BYOK polymorphic kernel targets (hc4j_collective_execute_kernel) */
+#define HC4X_KERNEL_TARGET_CUDA_PTX     0U
+#define HC4X_KERNEL_TARGET_VULKAN_SPIRV 1U
+#define HC4X_KERNEL_TARGET_PORTABLE_WGSL 2U
+
+/* Raw SPIR-V parameter passing modes */
+#define HC4X_SPIRV_PARAM_UNIFORM        0U
+#define HC4X_SPIRV_PARAM_PUSH_CONSTANTS 1U
+
+/* OS external memory export handle kinds (hc4j_collective_export_buffer_handle) */
+#define HC4X_EXT_HANDLE_AUTO            0U
+#define HC4X_EXT_HANDLE_OPAQUE_FD       1U
+#define HC4X_EXT_HANDLE_DMA_BUF_FD      2U
+#define HC4X_EXT_HANDLE_OPAQUE_WIN32    3U
+
 /* Matrix multiplication transpose flags */
 #define HC4J_FLAG_TRANS_A        1U
 #define HC4J_FLAG_TRANS_B        2U
@@ -229,6 +244,26 @@ typedef struct IslandHeaderC {
     uint32_t internal_transport;
     uint32_t member_count;
 } IslandHeaderC;
+
+/** Descriptor for a polymorphic BYOK compute kernel (112 bytes on 64-bit). */
+typedef struct PolymorphicKernelDescC {
+    const uint8_t* ptx_ptr;
+    size_t ptx_len;
+    const uint8_t* ptx_entry_ptr;
+    size_t ptx_entry_len;
+    const uint32_t* spv_ptr;
+    size_t spv_word_count;
+    const uint8_t* spv_entry_ptr;
+    size_t spv_entry_len;
+    const uint8_t* wgsl_ptr;
+    size_t wgsl_len;
+    const uint8_t* wgsl_entry_ptr;
+    size_t wgsl_entry_len;
+    uint32_t spv_param_mode;
+    uint32_t cuda_block_x;
+    uint32_t cuda_block_y;
+    uint32_t cuda_block_z;
+} PolymorphicKernelDescC;
 
 /** Host CPU node capabilities for Tier 3 in-place execution & Tier 1 spilling (32 bytes). */
 typedef struct HostCpuProfileC {
@@ -578,6 +613,28 @@ int32_t hc4j_collective_merge_split_kv_f32(uint32_t num_heads, uint32_t head_dim
                                            const float* const* ptr_partials_stats, float* ptr_out);
 int32_t hc4j_collective_elem_mul(uint64_t handle, uint32_t rank, uint64_t buf_a, uint64_t buf_b,
                                  uint64_t buf_out, uint32_t count);
+int32_t hc4j_collective_dispatch_wgsl(uint64_t handle, uint32_t rank,
+                                      const uint8_t* wgsl_ptr, size_t wgsl_len,
+                                      const uint8_t* entry_ptr, size_t entry_len,
+                                      const uint64_t* bufs_ptr, uint32_t buf_count,
+                                      const uint8_t* params_ptr, size_t params_len,
+                                      uint32_t gx, uint32_t gy, uint32_t gz);
+int32_t hc4j_collective_dispatch_spirv(uint64_t handle, uint32_t rank,
+                                       const uint32_t* spv_ptr, size_t spv_word_count,
+                                       const uint8_t* entry_ptr, size_t entry_len,
+                                       const uint64_t* bufs_ptr, uint32_t buf_count,
+                                       const uint8_t* params_ptr, size_t params_len,
+                                       uint32_t param_mode, uint32_t gx, uint32_t gy, uint32_t gz);
+int32_t hc4j_collective_execute_kernel(uint64_t handle, uint32_t rank,
+                                       const PolymorphicKernelDescC* desc,
+                                       const uint64_t* bufs_ptr, uint32_t buf_count,
+                                       const uint8_t* params_ptr, size_t params_len,
+                                       uint32_t gx, uint32_t gy, uint32_t gz,
+                                       uint32_t* out_target_used);
+int32_t hc4j_collective_export_buffer_handle(uint64_t handle, uint64_t buf_id,
+                                             uint32_t preferred_kind, uint32_t* out_kind,
+                                             uint64_t* out_raw_handle, uint64_t* out_alloc_size,
+                                             uint32_t* out_dedicated);
 
 /* ========================================================================= */
 /* 10. Multi-Threaded SIMD CPU-in-Place Kernels (4 symbols)                  */

@@ -95,6 +95,10 @@ public final class NativeEngine {
     private static MethodHandle collGemmBiasActHandle;
     private static MethodHandle collSplitKvAttnHandle;
     private static MethodHandle collElemMulHandle;
+    private static MethodHandle collDispatchWgslHandle;
+    private static MethodHandle collDispatchSpirvHandle;
+    private static MethodHandle collExecuteKernelHandle;
+    private static MethodHandle collExportBufferHandle;
 
     private NativeEngine() {
         throw new AssertionError("No instances of NativeEngine");
@@ -329,6 +333,35 @@ public final class NativeEngine {
         collElemMulHandle = linker.downcallHandle(lookup.find("hc4j_collective_elem_mul").orElseThrow(),
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
                         ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
+
+        collDispatchWgslHandle = linker.downcallHandle(lookup.find("hc4j_collective_dispatch_wgsl").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+
+        collDispatchSpirvHandle = linker.downcallHandle(lookup.find("hc4j_collective_dispatch_spirv").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+
+        collExecuteKernelHandle = linker.downcallHandle(lookup.find("hc4j_collective_execute_kernel").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS));
+
+        collExportBufferHandle = linker.downcallHandle(lookup.find("hc4j_collective_export_buffer_handle").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS));
     }
 
     /**
@@ -1079,6 +1112,76 @@ public final class NativeEngine {
             if (t instanceof RuntimeException re) throw re;
             if (t instanceof Error err) throw err;
             throw new RuntimeException("HC4J collective elemMul failed", t);
+        }
+    }
+
+    public static void dispatchWgsl(long handle, int rank, MemorySegment wgsl, long wgslLen,
+                                    MemorySegment entry, long entryLen, MemorySegment bufs, int bufCount,
+                                    MemorySegment params, long paramsLen, int gx, int gy, int gz) {
+        ensureInitialized();
+        try {
+            int status = (int) collDispatchWgslHandle.invokeExact(handle, rank, wgsl, wgslLen,
+                    entry, entryLen, bufs, bufCount, params, paramsLen, gx, gy, gz);
+            checkStatus(status, "Collective.dispatchWgsl");
+        } catch (Throwable t) {
+            if (t instanceof RuntimeException re) throw re;
+            if (t instanceof Error err) throw err;
+            throw new RuntimeException("HC4J collective dispatchWgsl failed", t);
+        }
+    }
+
+    public static void dispatchSpirv(long handle, int rank, MemorySegment spv, long wordCount,
+                                     MemorySegment entry, long entryLen, MemorySegment bufs, int bufCount,
+                                     MemorySegment params, long paramsLen, int paramMode, int gx, int gy, int gz) {
+        ensureInitialized();
+        try {
+            int status = (int) collDispatchSpirvHandle.invokeExact(handle, rank, spv, wordCount,
+                    entry, entryLen, bufs, bufCount, params, paramsLen, paramMode, gx, gy, gz);
+            checkStatus(status, "Collective.dispatchSpirv");
+        } catch (Throwable t) {
+            if (t instanceof RuntimeException re) throw re;
+            if (t instanceof Error err) throw err;
+            throw new RuntimeException("HC4J collective dispatchSpirv failed", t);
+        }
+    }
+
+    public static int executeKernel(long handle, int rank, MemorySegment desc,
+                                    MemorySegment bufs, int bufCount, MemorySegment params, long paramsLen,
+                                    int gx, int gy, int gz) {
+        ensureInitialized();
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outTarget = arena.allocate(ValueLayout.JAVA_INT);
+            int status = (int) collExecuteKernelHandle.invokeExact(handle, rank, desc,
+                    bufs, bufCount, params, paramsLen, gx, gy, gz, outTarget);
+            checkStatus(status, "Collective.executeKernel");
+            return outTarget.get(ValueLayout.JAVA_INT, 0);
+        } catch (Throwable t) {
+            if (t instanceof RuntimeException re) throw re;
+            if (t instanceof Error err) throw err;
+            throw new RuntimeException("HC4J collective executeKernel failed", t);
+        }
+    }
+
+    public static long[] exportBufferHandle(long handle, long bufId, int preferredKind) {
+        ensureInitialized();
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outKind = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment outRaw = arena.allocate(ValueLayout.JAVA_LONG);
+            MemorySegment outSize = arena.allocate(ValueLayout.JAVA_LONG);
+            MemorySegment outDed = arena.allocate(ValueLayout.JAVA_INT);
+            int status = (int) collExportBufferHandle.invokeExact(handle, bufId, preferredKind,
+                    outKind, outRaw, outSize, outDed);
+            checkStatus(status, "Collective.exportBufferHandle");
+            return new long[] {
+                    Integer.toUnsignedLong(outKind.get(ValueLayout.JAVA_INT, 0)),
+                    outRaw.get(ValueLayout.JAVA_LONG, 0),
+                    outSize.get(ValueLayout.JAVA_LONG, 0),
+                    Integer.toUnsignedLong(outDed.get(ValueLayout.JAVA_INT, 0))
+            };
+        } catch (Throwable t) {
+            if (t instanceof RuntimeException re) throw re;
+            if (t instanceof Error err) throw err;
+            throw new RuntimeException("HC4J collective exportBufferHandle failed", t);
         }
     }
 }
