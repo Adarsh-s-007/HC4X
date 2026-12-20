@@ -34,8 +34,10 @@ pub(crate) fn env_alias(primary: &str, legacy: &str) -> Option<String> {
 }
 
 pub use collective::backend::{
-    DeviceProfileC, LinkInfo, TRANSPORT_HOST_SHARED_DMA, TRANSPORT_HOST_STAGED, TRANSPORT_PEER_TO_PEER,
+    DeviceProfileC, ExportedMemoryHandle, ExternalHandleKind, LinkInfo, SpirvParamMode,
+    TRANSPORT_HOST_SHARED_DMA, TRANSPORT_HOST_STAGED, TRANSPORT_PEER_TO_PEER,
 };
+pub use collective::byok::{ClusterKernel, ClusterKernelBuilder, KernelTarget};
 pub use collective::cpu_kernels::{
     CPU_ACT_GELU, CPU_ACT_NONE, CPU_ACT_RELU, CPU_ACT_SILU, cpu_gemm_f32, cpu_gemm_f32_f16,
     cpu_mlp_slice_f32, cpu_split_kv_attn_f32, cpu_split_kv_attn_strided_f32,
@@ -2003,6 +2005,133 @@ impl Collective {
 
     pub fn elem_mul(&self, rank: u32, buf_a: u64, buf_b: u64, buf_out: u64, count: u32) -> Hc4jResult<()> {
         collective::with_backend(self.handle, |b| b.elem_mul(rank as usize, buf_a, buf_b, buf_out, count))
+    }
+
+    /// Exports an OS-native external memory handle (`OPAQUE_FD` / `DMA_BUF_EXT` / `OPAQUE_WIN32`)
+    /// for a Vulkan-backed `CollectiveBuffer`.
+    pub fn export_buffer_handle(
+        &self,
+        buffer_id: u64,
+        preferred: Option<ExternalHandleKind>,
+    ) -> Hc4jResult<ExportedMemoryHandle> {
+        collective::with_backend(self.handle, |b| b.export_buffer_handle(buffer_id, preferred))
+    }
+
+    /// Dispatches a custom WGSL compute shader directly on `CollectiveBuffer`s in VRAM.
+    pub fn dispatch_custom_wgsl(
+        &self,
+        rank: u32,
+        wgsl_source: &str,
+        entry_point: &str,
+        buffers: &[u64],
+        params: &[u8],
+        grid: [u32; 3],
+    ) -> Hc4jResult<()> {
+        collective::with_backend(self.handle, |b| {
+            b.dispatch_custom_wgsl(rank as usize, wgsl_source, entry_point, buffers, params, grid)
+        })
+    }
+
+    /// Dispatches a raw SPIR-V compute shader directly on `CollectiveBuffer`s in VRAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_custom_spirv(
+        &self,
+        rank: u32,
+        spirv_words: &[u32],
+        entry_point: &str,
+        buffers: &[u64],
+        params: &[u8],
+        param_mode: SpirvParamMode,
+        grid: [u32; 3],
+    ) -> Hc4jResult<()> {
+        collective::with_backend(self.handle, |b| {
+            b.dispatch_custom_spirv(
+                rank as usize,
+                spirv_words,
+                entry_point,
+                buffers,
+                params,
+                param_mode,
+                grid,
+            )
+        })
+    }
+
+    /// Resolves which [`KernelTarget`] will execute `kernel` on `rank`.
+    pub fn resolve_kernel_target(&self, rank: u32, kernel: &ClusterKernel) -> Hc4jResult<KernelTarget> {
+        collective::with_backend(self.handle, |b| {
+            collective::byok::resolve_target_for_backend(b, rank as usize, kernel)
+        })
+    }
+
+    /// Executes a polymorphic [`ClusterKernel`] on `rank` and returns the target used.
+    pub fn execute_kernel(
+        &self,
+        rank: u32,
+        kernel: &ClusterKernel,
+        buffers: &[u64],
+        params: &[u8],
+        grid: [u32; 3],
+    ) -> Hc4jResult<KernelTarget> {
+        collective::with_backend(self.handle, |b| {
+            collective::byok::execute_kernel_on_backend(b, rank as usize, kernel, buffers, params, grid)
+        })
+    }
+
+    /// Executes a polymorphic [`ClusterKernel`] concurrently across multiple ranks.
+    pub fn execute_kernel_parallel(
+        &self,
+        kernel: &ClusterKernel,
+        invocations: &[(usize, &[u64], [u32; 3])],
+        params: &[u8],
+    ) -> Hc4jResult<Vec<KernelTarget>> {
+        collective::with_backend(self.handle, |b| {
+            collective::byok::execute_kernel_parallel_on_backend(b, kernel, invocations, params)
+        })
+    }
+
+    /// Profiles `kernel` across all ranks and returns calibrated [`DeviceProfileC`] entries.
+    pub fn profile_kernel_profiles(
+        &self,
+        kernel: &ClusterKernel,
+        sample_buffers_per_rank: &[&[u64]],
+        params: &[u8],
+        grid: [u32; 3],
+        sample_flops: f64,
+    ) -> Hc4jResult<(Vec<DeviceProfileC>, Vec<KernelTarget>)> {
+        collective::with_backend(self.handle, |b| {
+            collective::byok::profile_kernel_on_backend(
+                b,
+                kernel,
+                sample_buffers_per_rank,
+                params,
+                grid,
+                sample_flops,
+            )
+        })
+    }
+
+    /// Profiles `kernel` across all ranks and feeds the measured rates into Theorems 1–4.
+    pub fn plan_work_for_kernel(
+        &self,
+        kernel: &ClusterKernel,
+        sample_buffers_per_rank: &[&[u64]],
+        params: &[u8],
+        grid: [u32; 3],
+        sample_flops: f64,
+        spec: &WorkloadSpec,
+    ) -> Hc4jResult<(WorkloadPlan, Vec<KernelTarget>)> {
+        collective::with_backend(self.handle, |b| {
+            collective::byok::plan_work_for_kernel_on_backend(
+                b,
+                kernel,
+                sample_buffers_per_rank,
+                params,
+                grid,
+                sample_flops,
+                spec,
+            )
+        })
     }
 }
 

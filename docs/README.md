@@ -32,7 +32,7 @@ Welcome to the official documentation for **`hc4x`** (`CH-Abhinav/HC4X`) — the
 | [Java 25 API (`hc4j`)](reference/api-java.md) | Exported JPMS packages: `hc4j`, `hc4j.engine`, `hc4j.linalg`, `hc4j.nn`, `hc4j.collective` |
 | [Rust API (`hc4rs` & `hc4x-llm`)](reference/api-rust.md) | Safe Rust tensors, kernels, collectives, optimizer, GGUF/Safetensors loaders & LLM runner |
 | [Python API (`hc4py`)](reference/api-python.md) | `hc4py` modules, `Tensor`, `QuantizedTensor`, `FusedExpr`, `Collective`, `optimizer` |
-| [C99 ABI Reference](reference/c-abi-reference.md) | All 119 functions, 13 `#[repr(C)]` structs & status codes in `native/include/hc4x.h` |
+| [C99 ABI Reference](reference/c-abi-reference.md) | All 123 functions, 14 `#[repr(C)]` structs & status codes in `native/include/hc4x.h` |
 | [Performance & Benchmarks](reference/performance.md) | `hc4x` vs. `llama.cpp` Vulkan (`b13171`) parity on 1× T4, 2× T4 collectives vs. NCCL/PyTorch, Intel UHD 620 & JMH |
 
 ## Contributing (`docs/contributing/`)
@@ -40,4 +40,4 @@ Welcome to the official documentation for **`hc4x`** (`CH-Abhinav/HC4X`) — the
 | Document | Focus |
 | :--- | :--- |
 | [Contributing Index](contributing/README.md) | Module layout, verification gates & entry points |
-| [SDK Authoring Guide](contributing/sdk-authoring-guide.md) | Contract, 119 C-ABI exports, safety invariants & starter blueprints for Path A (FFI) and Path B (JVM) |
+| [SDK Authoring Guide](contributing/sdk-authoring-guide.md) | Contract, 123 C-ABI exports, safety invariants & starter blueprints for Path A (FFI) and Path B (JVM) |

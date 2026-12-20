@@ -212,3 +212,26 @@ class RolePlanHeaderC(ctypes.Structure):
         ("cpu_reclaimed", ctypes.c_uint32),
         ("regime_code", ctypes.c_uint32),
     ]
+
+
+class PolymorphicKernelDescC(ctypes.Structure):
+    """Descriptor for a polymorphic BYOK compute kernel (112 bytes on 64-bit)."""
+
+    _fields_ = [
+        ("ptx_ptr", ctypes.c_void_p),
+        ("ptx_len", ctypes.c_size_t),
+        ("ptx_entry_ptr", ctypes.c_void_p),
+        ("ptx_entry_len", ctypes.c_size_t),
+        ("spv_ptr", ctypes.c_void_p),
+        ("spv_word_count", ctypes.c_size_t),
+        ("spv_entry_ptr", ctypes.c_void_p),
+        ("spv_entry_len", ctypes.c_size_t),
+        ("wgsl_ptr", ctypes.c_void_p),
+        ("wgsl_len", ctypes.c_size_t),
+        ("wgsl_entry_ptr", ctypes.c_void_p),
+        ("wgsl_entry_len", ctypes.c_size_t),
+        ("spv_param_mode", ctypes.c_uint32),
+        ("cuda_block_x", ctypes.c_uint32),
+        ("cuda_block_y", ctypes.c_uint32),
+        ("cuda_block_z", ctypes.c_uint32),
+    ]

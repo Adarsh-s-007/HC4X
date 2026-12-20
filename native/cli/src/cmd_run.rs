@@ -5,7 +5,7 @@ use std::io::{self, BufRead, Write};
 use hc4rs::{Collective, DType, HostCpuProfile};
 use hc4x_llm::{
     ChatMessage, ChatRole, ChatTemplate, GenerationConfig, GenerationStats, LlmBackend, ModelArch,
-    SamplerConfig, Tokenizer, UnifiedLlmRunner,
+    PrefixCache, SamplerConfig, Tokenizer, UnifiedLlmRunner,
 };
 
 use crate::args::{ChatTemplateArg, RunArgs};
@@ -66,10 +66,18 @@ fn print_stats_stderr(stats: &GenerationStats, distributed: bool) {
         DType::F32 => "f32",
         DType::I32 => "i32",
     };
+    let prefill_tok_desc = if stats.cached_prompt_tokens > 0 {
+        format!(
+            "{} toks (cached: {}, new: {})",
+            stats.prompt_tokens, stats.cached_prompt_tokens, stats.prefill_new_tokens
+        )
+    } else {
+        format!("{} toks", stats.prompt_tokens)
+    };
     eprintln!(
-        "\n[hc4x] prefill: {:.1} tok/s ({} toks, {:.0} ms) | decode: {:.1} tok/s ({} toks, {:.0} ms) | vram: {} MiB | kv: {} | backend: {}",
+        "\n[hc4x] prefill: {:.1} tok/s ({}, {:.0} ms) | decode: {:.1} tok/s ({} toks, {:.0} ms) | vram: {} MiB | kv: {} | backend: {}",
         stats.prefill_tok_per_sec,
-        stats.prompt_tokens,
+        prefill_tok_desc,
         stats.prefill_ms,
         stats.decode_tok_per_sec,
         stats.generated_tokens,
@@ -197,6 +205,7 @@ pub fn execute_run(args: &RunArgs) -> Result<(), String> {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     let mut stdout = io::stdout();
+    let mut prefix_cache = PrefixCache::new(0, 0);
 
     loop {
         eprint!("\n> ");
@@ -213,6 +222,7 @@ pub fn execute_run(args: &RunArgs) -> Result<(), String> {
         }
         if input == "/clear" {
             history.retain(|m| m.role == ChatRole::System);
+            prefix_cache.clear();
             runner.reset_kv_cache();
             eprintln!("[hc4x] conversation & KV cache cleared.");
             continue;
@@ -223,12 +233,22 @@ pub fn execute_run(args: &RunArgs) -> Result<(), String> {
             content: input.to_owned(),
         });
         let prompt_ids = build_prompt_tokens(&tokenizer, template, &history);
+        let pm = prefix_cache
+            .prepare_prompt(&mut runner, &prompt_ids)
+            .map_err(|e| format!("prefix cache error: {e:?}"))?;
         let (reply, stats) = runner
-            .generate_stream(&tokenizer, &prompt_ids, &gen_cfg, &[], |chunk| {
-                let _ = stdout.write_all(chunk.as_bytes());
-                let _ = stdout.flush();
-                true
-            })
+            .generate_stream_from_cached(
+                &tokenizer,
+                &prompt_ids,
+                pm.new_tokens_start,
+                &gen_cfg,
+                &[],
+                |chunk| {
+                    let _ = stdout.write_all(chunk.as_bytes());
+                    let _ = stdout.flush();
+                    true
+                },
+            )
             .map_err(|e| format!("generation failed: {e:?}"))?;
         let _ = writeln!(stdout);
         let _ = stdout.flush();

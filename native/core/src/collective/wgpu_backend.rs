@@ -37,6 +37,7 @@ pub struct Node {
     pub(crate) gated_act_mul: wgpu::ComputePipeline,
     pub(crate) linear_trans_b: wgpu::ComputePipeline,
     pub(crate) dummy_bias: wgpu::Buffer,
+    custom_pipelines: Mutex<HashMap<(u64, u64), wgpu::ComputePipeline>>,
     max_workgroups: u32,
 }
 
@@ -199,6 +200,7 @@ impl Node {
             gated_act_mul,
             linear_trans_b,
             dummy_bias,
+            custom_pipelines: Mutex::new(HashMap::new()),
             max_workgroups: limits.max_compute_workgroups_per_dimension,
         })
     }
@@ -1384,6 +1386,166 @@ impl CollectiveBackend for WgpuStagedBackend {
     fn islands(&self) -> &[IslandInfo] {
         self.islands
             .get_or_init(|| detect_islands(self.ranks(), &self.profiles, self.links()))
+    }
+
+    fn dispatch_custom_wgsl(
+        &self,
+        rank: usize,
+        wgsl_source: &str,
+        entry_point: &str,
+        buffers: &[u64],
+        params: &[u8],
+        grid: [u32; 3],
+    ) -> Hc4jResult<()> {
+        use std::hash::{Hash, Hasher};
+
+        if rank >= self.nodes.len() {
+            return Err(Hc4jError::InvalidParam("rank out of range"));
+        }
+        if wgsl_source.trim().is_empty() || entry_point.trim().is_empty() {
+            return Err(Hc4jError::InvalidParam(
+                "custom WGSL source and entry point must not be empty",
+            ));
+        }
+        if buffers.is_empty() || buffers.len() > 8 {
+            return Err(Hc4jError::InvalidParam(
+                "custom WGSL dispatch requires 1..=8 buffers",
+            ));
+        }
+        if params.len() > 256 {
+            return Err(Hc4jError::InvalidParam(
+                "custom WGSL params exceed 256 bytes",
+            ));
+        }
+        if grid[0] == 0 || grid[1] == 0 || grid[2] == 0 {
+            return Err(Hc4jError::InvalidParam(
+                "custom WGSL grid dimensions must all be >= 1",
+            ));
+        }
+        let node = &self.nodes[rank];
+        if grid[0] > node.max_workgroups
+            || grid[1] > node.max_workgroups
+            || grid[2] > node.max_workgroups
+        {
+            return Err(Hc4jError::InvalidParam(
+                "custom WGSL grid exceeds device max workgroups per dimension",
+            ));
+        }
+
+        // Validate via naga before creating a wgpu ShaderModule to avoid uncaptured errors.
+        let module = naga::front::wgsl::parse_str(wgsl_source).map_err(|e| {
+            eprintln!("[HC4J] wgpu custom WGSL parse error: {e}");
+            Hc4jError::InvalidParam("custom WGSL parse error")
+        })?;
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        validator.validate(&module).map_err(|e| {
+            eprintln!("[HC4J] wgpu custom WGSL validation error: {e}");
+            Hc4jError::InvalidParam("custom WGSL validation error")
+        })?;
+
+        let hash_of = |s: &str| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let key = (hash_of(wgsl_source), hash_of(entry_point));
+
+        let pipeline = {
+            let mut cache = node.custom_pipelines.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(p) = cache.get(&key) {
+                p.clone()
+            } else {
+                let shader = node.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("HC4J BYOK Custom WGSL"),
+                    source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
+                });
+                let pipe = node.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("HC4J BYOK Custom WGSL"),
+                    layout: None,
+                    module: &shader,
+                    entry_point: Some(entry_point),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        zero_initialize_workgroup_memory: false,
+                        ..Default::default()
+                    },
+                    cache: None,
+                });
+                cache.insert(key, pipe.clone());
+                pipe
+            }
+        };
+
+        let guard = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut wgpu_bufs = Vec::with_capacity(buffers.len());
+        for &buf_id in buffers {
+            let entry = guard
+                .get(&buf_id)
+                .ok_or(Hc4jError::InvalidParam("invalid collective buffer id"))?;
+            if entry.rank != rank {
+                return Err(Hc4jError::InvalidParam(
+                    "custom WGSL buffers must belong to specified rank",
+                ));
+            }
+            wgpu_bufs.push(entry.buffer.clone());
+        }
+        drop(guard);
+
+        let uniform = if !params.is_empty() {
+            let padded_len = params.len().next_multiple_of(16).max(16);
+            let mut padded = vec![0u8; padded_len];
+            padded[..params.len()].copy_from_slice(params);
+            let u = node.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("HC4J BYOK Custom Params"),
+                size: padded_len as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            node.queue.write_buffer(&u, 0, &padded);
+            Some(u)
+        } else {
+            None
+        };
+
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = wgpu_bufs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: b.as_entire_binding(),
+            })
+            .collect();
+        if let Some(ref u) = uniform {
+            entries.push(wgpu::BindGroupEntry {
+                binding: wgpu_bufs.len() as u32,
+                resource: u.as_entire_binding(),
+            });
+        }
+        let bg = node.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("HC4J BYOK Custom BindGroup"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+
+        let mut encoder = node
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("HC4J BYOK Custom Encoder"),
+            });
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("HC4J BYOK Custom Pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&pipeline);
+            cpass.set_bind_group(0, &bg, &[]);
+            cpass.dispatch_workgroups(grid[0], grid[1], grid[2]);
+        }
+        node.queue.submit(Some(encoder.finish()));
+        node.wait()?;
+        Ok(())
     }
 }
 

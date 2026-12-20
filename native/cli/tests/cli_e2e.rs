@@ -247,6 +247,10 @@ fn serve_openai_http_stream_and_nonstream_e2e() {
         chat_template: ChatTemplateArg::ChatMl,
         distributed: None,
         backend: None,
+        prefix_slots: 4,
+        prefix_cache_mb: 64,
+        no_prefix_cache: false,
+        api_key: None,
     };
     let state = Arc::new(ServerState::from_model_path(&path, &serve_args).unwrap());
     let stop = Arc::new(AtomicBool::new(false));
@@ -498,4 +502,156 @@ fn run_subcommand_on_synthetic_gguf_e2e() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.trim().is_empty(), "expected non-empty generated stdout");
+}
+
+#[test]
+fn serve_prefix_cache_completions_metrics_and_auth_e2e() {
+    let mut path = std::env::temp_dir();
+    path.push("hc4x_cli_test_serve_x3.gguf");
+    build_synthetic_qwen2_gguf(&path);
+
+    let serve_args = ServeArgs {
+        model: path.to_string_lossy().into_owned(),
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        model_name: Some("test-qwen2-x3".to_owned()),
+        max_seq_len: 128,
+        dtype: hc4rs::DType::F32,
+        kv_dtype: hc4rs::DType::F16,
+        chat_template: ChatTemplateArg::ChatMl,
+        distributed: None,
+        backend: None,
+        prefix_slots: 4,
+        prefix_cache_mb: 64,
+        no_prefix_cache: false,
+        api_key: Some("secret-test-key".to_owned()),
+    };
+    let state = Arc::new(ServerState::from_model_path(&path, &serve_args).unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (addr, handle) = bind_server("127.0.0.1", 0, Arc::clone(&state), Arc::clone(&stop)).unwrap();
+
+    // 1. /health remains accessible without auth
+    let (st_h, _, _) = send_http(addr, &state, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(st_h.contains("200"), "expected /health 200 without auth, got {st_h}");
+
+    // 2. /v1/models requires valid Bearer API key
+    let (st_unauth, _, _) = send_http(addr, &state, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(st_unauth.contains("401"), "expected 401 without key, got {st_unauth}");
+    let (st_bad, _, _) = send_http(
+        addr,
+        &state,
+        "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-key\r\n\r\n",
+    );
+    assert!(st_bad.contains("401"), "expected 401 with wrong key, got {st_bad}");
+    let (st_ok, _, _) = send_http(
+        addr,
+        &state,
+        "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-test-key\r\n\r\n",
+    );
+    assert!(st_ok.contains("200"), "expected 200 with valid key, got {st_ok}");
+
+    // 3. Two /v1/chat/completions requests sharing a prefix -> cached_tokens > 0 & identical output
+    let chat_body = r#"{"model":"test-qwen2-x3","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"hello"}],"max_tokens":4,"temperature":0.0}"#;
+    let chat_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-test-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        chat_body.len(),
+        chat_body
+    );
+    let (st_c1, _, body_c1) = send_http(addr, &state, &chat_req);
+    assert!(st_c1.contains("200"), "chat 1 failed: {st_c1} {body_c1}");
+    let j1 = JsonValue::parse(&body_c1).unwrap();
+    let txt1 = j1.get("choices").unwrap().as_array().unwrap()[0]
+        .get("message")
+        .unwrap()
+        .get("content")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (st_c2, _, body_c2) = send_http(addr, &state, &chat_req);
+    assert!(st_c2.contains("200"), "chat 2 failed: {st_c2} {body_c2}");
+    let j2 = JsonValue::parse(&body_c2).unwrap();
+    let txt2 = j2.get("choices").unwrap().as_array().unwrap()[0]
+        .get("message")
+        .unwrap()
+        .get("content")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cached_toks = j2
+        .get("usage")
+        .unwrap()
+        .get("prompt_tokens_details")
+        .unwrap()
+        .get("cached_tokens")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    assert!(cached_toks > 0, "expected cached_tokens > 0 on second chat request, got {body_c2}");
+    assert_eq!(txt1, txt2, "prefix-cached chat output diverged");
+
+    // 4. POST /v1/completions (non-stream + stream SSE)
+    let cmpl_body = r#"{"prompt":"hi","max_tokens":4,"temperature":0.0,"stream":false}"#;
+    let cmpl_req = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-test-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        cmpl_body.len(),
+        cmpl_body
+    );
+    let (st_p, _, body_p) = send_http(addr, &state, &cmpl_req);
+    assert!(st_p.contains("200"), "completions non-stream failed: {st_p} {body_p}");
+    let jp = JsonValue::parse(&body_p).unwrap();
+    assert_eq!(jp.get("object").and_then(JsonValue::as_str), Some("text_completion"));
+    let ns_text = jp.get("choices").unwrap().as_array().unwrap()[0]
+        .get("text")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+
+    let cmpl_sse_body = r#"{"prompt":"hi","max_tokens":4,"temperature":0.0,"stream":true}"#;
+    let cmpl_sse_req = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-test-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        cmpl_sse_body.len(),
+        cmpl_sse_body
+    );
+    let (st_ps, hdr_ps, body_ps) = send_http(addr, &state, &cmpl_sse_req);
+    assert!(st_ps.contains("200"), "completions SSE failed: {st_ps}");
+    assert!(hdr_ps.to_ascii_lowercase().contains("text/event-stream"));
+    assert!(body_ps.contains("data: [DONE]"));
+    assert!(body_ps.contains("\"object\":\"text_completion\""));
+    let mut sse_text = String::new();
+    for line in body_ps.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let ev = JsonValue::parse(data).unwrap();
+        if let Some(t) = ev.get("choices").unwrap().as_array().unwrap()[0]
+            .get("text")
+            .and_then(JsonValue::as_str)
+        {
+            sse_text.push_str(t);
+        }
+    }
+    assert_eq!(sse_text, ns_text);
+
+    // 5. GET /metrics (Prometheus text + JSON)
+    let (st_mp, _, body_mp) = send_http(addr, &state, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(st_mp.contains("200"));
+    assert!(body_mp.contains("hc4x_requests_total 4"));
+    assert!(body_mp.contains("hc4x_tokens_cached_total "));
+    assert!(body_mp.contains("hc4x_prefix_cache_hits_total "));
+
+    let (st_mj, _, body_mj) =
+        send_http(addr, &state, "GET /metrics?format=json HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(st_mj.contains("200"));
+    let jm = JsonValue::parse(&body_mj).unwrap();
+    assert_eq!(jm.get("requests_total").and_then(JsonValue::as_u64), Some(4));
+    assert!(jm.get("tokens_cached_total").and_then(JsonValue::as_u64).unwrap_or(0) > 0);
+
+    stop.store(true, Ordering::Release);
+    let _ = handle.join();
+    let _ = fs::remove_file(&path);
 }

@@ -433,7 +433,13 @@ pub(crate) fn alloc_exportable_fd(
         return None;
     }
 
-    Some(BufMem { buffer, memory, size: req.size })
+    Some(BufMem {
+        buffer,
+        memory,
+        size: req.size,
+        exportable_types: vk::ExternalMemoryHandleTypeFlags::empty(),
+        is_dedicated: false,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -531,7 +537,13 @@ pub(crate) fn import_memory_fd(
         return None;
     }
 
-    Some(BufMem { buffer, memory, size: req.size })
+    Some(BufMem {
+        buffer,
+        memory,
+        size: req.size,
+        exportable_types: vk::ExternalMemoryHandleTypeFlags::empty(),
+        is_dedicated: false,
+    })
 }
 
 // ── Windows OPAQUE_WIN32 Transport ──────────────────────────────────────────
@@ -589,7 +601,13 @@ pub(crate) fn alloc_exportable_win32(
         return None;
     }
 
-    Some(BufMem { buffer, memory, size: req.size })
+    Some(BufMem {
+        buffer,
+        memory,
+        size: req.size,
+        exportable_types: vk::ExternalMemoryHandleTypeFlags::empty(),
+        is_dedicated: false,
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -668,7 +686,13 @@ pub(crate) fn import_win32_handle(
         return None;
     }
 
-    Some(BufMem { buffer, memory, size: req.size })
+    Some(BufMem {
+        buffer,
+        memory,
+        size: req.size,
+        exportable_types: vk::ExternalMemoryHandleTypeFlags::empty(),
+        is_dedicated: false,
+    })
 }
 
 // ── VK_EXT_external_memory_host (Tier 1.5) ───────────────────────────────────
@@ -739,7 +763,13 @@ pub(crate) fn alloc_host_imported(
         return None;
     }
 
-    Some(BufMem { buffer, memory, size: req.size })
+    Some(BufMem {
+        buffer,
+        memory,
+        size: req.size,
+        exportable_types: vk::ExternalMemoryHandleTypeFlags::empty(),
+        is_dedicated: false,
+    })
 }
 
 // ── Timeline Semaphore Creation ─────────────────────────────────────────────

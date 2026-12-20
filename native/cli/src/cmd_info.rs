@@ -89,5 +89,16 @@ pub fn run_info() -> Result<(), String> {
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     println!("Vulkan Fast   : unavailable (platform uses wgpu)");
+    let cuda_status = if hc4rs::collective::is_cuda_ptx_available() {
+        "available"
+    } else {
+        "unavailable (no libcuda/NVIDIA GPU)"
+    };
+    let spirv_status = if cfg!(any(target_os = "windows", target_os = "linux")) {
+        "available"
+    } else {
+        "unavailable (platform uses wgpu)"
+    };
+    println!("BYOK Plugins  : cuda_ptx={cuda_status} | vulkan_spirv={spirv_status} | wgsl=available");
     Ok(())
 }

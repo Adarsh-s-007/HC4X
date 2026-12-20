@@ -18,7 +18,18 @@ from ._ffi import (
     ReadbackError,
     UnsupportedError,
 )
-from .collective import Collective, CollectiveBuffer, DeviceProfile, IslandInfo, Link, Transport, merge_split_kv
+from .collective import (
+    ClusterKernel,
+    Collective,
+    CollectiveBuffer,
+    DeviceProfile,
+    IslandInfo,
+    KernelTarget,
+    Link,
+    SpirvParamMode,
+    Transport,
+    merge_split_kv,
+)
 from .dtype import DType
 from .engine import (
     AdapterInfo,
@@ -60,6 +71,7 @@ __all__ = [
     "HOST_CPU_RANK",
     "Activation",
     "AdapterInfo",
+    "ClusterKernel",
     "Collective",
     "CollectiveBuffer",
     "DType",
@@ -76,6 +88,7 @@ __all__ = [
     "InvalidParamError",
     "IslandInfo",
     "Kernel",
+    "KernelTarget",
     "Link",
     "MatmulPlan",
     "MemoryTelemetry",
@@ -87,6 +100,7 @@ __all__ = [
     "Reduction",
     "RolePlan",
     "ShardAllocation",
+    "SpirvParamMode",
     "SplitKvAssignment",
     "SplitKvSpec",
     "Tensor",

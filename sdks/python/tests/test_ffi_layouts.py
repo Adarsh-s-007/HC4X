@@ -1,7 +1,7 @@
 # Copyright 2026 Abhinav Chinnala (chinnala.abhinav5@gmail.com)
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verifies 1-to-1 ctypes struct layouts, 119 C-ABI symbol bindings, and hc4j_last_error."""
+"""Verifies 1-to-1 ctypes struct layouts, 123 C-ABI symbol bindings, and hc4j_last_error."""
 
 import ctypes
 import unittest
@@ -17,6 +17,7 @@ from hc4py._ffi import (
     LinkInfo,
     MemStats,
     NotFoundError,
+    PolymorphicKernelDescC,
     RolePlanHeaderC,
     ShardAllocationC,
     SplitKvAssignmentC,
@@ -29,15 +30,15 @@ from hc4py._ffi import (
 
 
 class FfiLayoutsTest(unittest.TestCase):
-    def test_all_119_symbols_bound_and_resolvable(self) -> None:
+    def test_all_120_symbols_bound_and_resolvable(self) -> None:
         lib = get_library()
-        self.assertEqual(len(BOUND_SYMBOLS), 119)
-        self.assertEqual(len(set(BOUND_SYMBOLS)), 119)
+        self.assertEqual(len(BOUND_SYMBOLS), 123)
+        self.assertEqual(len(set(BOUND_SYMBOLS)), 123)
         for name in BOUND_SYMBOLS:
             fn = getattr(lib, name, None)
             self.assertIsNotNone(fn, f"Missing symbol {name}")
 
-    def test_all_13_struct_sizes_and_key_offsets(self) -> None:
+    def test_all_14_struct_sizes_and_key_offsets(self) -> None:
         expected_sizes = {
             MemStats: 168,
             EngineStats: 104,
@@ -52,10 +53,16 @@ class FfiLayoutsTest(unittest.TestCase):
             SplitKvSpecC: 48,
             SplitKvAssignmentC: 48,
             RolePlanHeaderC: 80,
+            PolymorphicKernelDescC: 112,
         }
-        self.assertEqual(len(expected_sizes), 13)
+        self.assertEqual(len(expected_sizes), 14)
         for cls, sz in expected_sizes.items():
             self.assertEqual(ctypes.sizeof(cls), sz, f"Size mismatch for {cls.__name__}")
+
+        self.assertEqual(PolymorphicKernelDescC.spv_ptr.offset, 32)
+        self.assertEqual(PolymorphicKernelDescC.wgsl_ptr.offset, 64)
+        self.assertEqual(PolymorphicKernelDescC.spv_param_mode.offset, 96)
+        self.assertEqual(PolymorphicKernelDescC.cuda_block_z.offset, 108)
 
         self.assertEqual(DeviceProfileC.vram_bandwidth_gbps.offset, 32)
         self.assertEqual(WorkloadSpecC.allow_spilling.offset, 84)

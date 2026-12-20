@@ -18,7 +18,7 @@ All compute kernels, tiered memory management (`VRAM -> Host RAM -> Disk`), Vulk
                                               |
                     +-------------------------v-------------------------+
                     |    native/ffi/  (hc4x-ffi -> libhc4j / hc4j.dll)  |
-                    |  native/include/hc4x.h (119 exports, 13 structs)  |
+                    |  native/include/hc4x.h (123 exports, 14 structs)  |
                     |  Every symbol wrapped in ffi_guard (zero panics)  |
                     +------------+------------------------+-------------+
                                  |                        |
@@ -85,7 +85,7 @@ int32_t len = hc4j_last_error(diag, sizeof(diag)); // thread-local UTF-8, NUL-te
 ```
 Passing `(NULL, 0)` queries the full UTF-8 byte length without copying. `hc4j_last_error` uses `ffi_guard_preserve_error`, so querying it never overwrites the stored diagnostic.
 
-### 3.2 Symbol Groups (119 Total Exports)
+### 3.2 Symbol Groups (123 Total Exports)
 
 1. **Engine & Error Diagnostics (`engine_abi.rs` — 7):**
    `hc4j_init_gpu`, `hc4j_batch_begin`, `hc4j_batch_end`, `hc4j_synchronize`, `hc4j_engine_stats`, `hc4j_adapter_info`, `hc4j_last_error`
@@ -104,15 +104,15 @@ Passing `(NULL, 0)` queries the full UTF-8 byte length without copying. `hc4j_la
    - NN & Transformer (10): `dispatch_activation_f32`, `dispatch_softmax_rows_f32`, `dispatch_layernorm_rows_f32`, `dispatch_rmsnorm_rows_f32`, `dispatch_cross_entropy_rows`, `dispatch_add_row_bias_f32`, `dispatch_kv_cache_append_f32`, `dispatch_gqa_decode_attn_f32`, `dispatch_embedding`, `dispatch_rope_f32`
    - Reductions (7): `dispatch_reduce_f32`, `dispatch_reduce_square_f32`, `dispatch_reduce_diff2_f32`, `dispatch_reduce_rows_f32`, `dispatch_argmax_rows`, `dispatch_reduce_axis_f32`, `dispatch_argmax_axis`
    - Fusion DAG Compiler (1): `hc4j_fused_dispatch`
-6. **Collective Runtime, Split-KV Merge & Host CPU Kernels (`collective_abi.rs` — 25):**
-   - Collectives (21): `hc4j_collective_create`, `hc4j_collective_destroy`, `hc4j_collective_ranks`, `hc4j_collective_link_count`, `hc4j_collective_link`, `hc4j_collective_device_name`, `hc4j_collective_backend_name`, `hc4j_collective_alloc`, `hc4j_collective_free`, `hc4j_collective_write`, `hc4j_collective_read`, `hc4j_collective_allreduce_sum`, `hc4j_collective_allreduce_sum_subset`, `hc4j_collective_gemm_bias_act`, `hc4j_collective_split_kv_attn`, `hc4j_collective_device_profile`, `hc4j_collective_ring_order`, `hc4j_collective_island_count`, `hc4j_collective_island`, `hc4j_collective_merge_split_kv_f32`, `hc4j_collective_elem_mul`
+6. **Collective Runtime, BYOK, Split-KV Merge & Host CPU Kernels (`collective_abi.rs` — 29):**
+   - Collectives & BYOK (25): `hc4j_collective_create`, `hc4j_collective_destroy`, `hc4j_collective_ranks`, `hc4j_collective_link_count`, `hc4j_collective_link`, `hc4j_collective_device_name`, `hc4j_collective_backend_name`, `hc4j_collective_alloc`, `hc4j_collective_free`, `hc4j_collective_write`, `hc4j_collective_read`, `hc4j_collective_allreduce_sum`, `hc4j_collective_allreduce_sum_subset`, `hc4j_collective_gemm_bias_act`, `hc4j_collective_split_kv_attn`, `hc4j_collective_device_profile`, `hc4j_collective_ring_order`, `hc4j_collective_island_count`, `hc4j_collective_island`, `hc4j_collective_merge_split_kv_f32`, `hc4j_collective_elem_mul`, `hc4j_collective_dispatch_wgsl`, `hc4j_collective_dispatch_spirv`, `hc4j_collective_execute_kernel`, `hc4j_collective_export_buffer_handle`
    - Host CPU AVX2 Kernels (4): `hc4j_cpu_gemm_f32`, `hc4j_cpu_gemm_f32_f16`, `hc4j_cpu_mlp_slice_f32`, `hc4j_cpu_split_kv_attn_f32`
 7. **Exact Theorems 1–4 Optimizer (`optimizer_abi.rs` — 2):**
    `hc4j_optimizer_plan_work`, `hc4j_optimizer_plan_roles`
 8. **Quantization (`quant_abi.rs` — 3):**
    `dispatch_dequantize_f32`, `dispatch_matmul_f32_quant`, `dispatch_embedding_quant`
 
-### 3.3 Exact `#[repr(C)]` Struct Layouts (13 Structs)
+### 3.3 Exact `#[repr(C)]` Struct Layouts (14 Structs)
 
 Every struct uses natural C alignment (`8`-byte aligned due to `u64`/`f64` fields, zero internal padding holes):
 

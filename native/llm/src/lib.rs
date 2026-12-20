@@ -5,6 +5,7 @@ pub mod chat;
 pub mod config;
 pub mod distributed;
 pub mod json;
+pub mod prefix_cache;
 pub mod runner;
 pub mod safetensors;
 pub mod sampler;
@@ -23,6 +24,9 @@ pub use chat::{ChatMessage, ChatRole, ChatTemplate};
 pub use config::{ModelArch, ModelConfig};
 pub use distributed::{DistributedRuntime, DistributedTpMlp, PersistentSplitKv};
 pub use json::{JsonValue, escape_json_str};
+pub use prefix_cache::{
+    KvPrefixSnapshot, PrefixCache, PrefixMatch, PrefixSource, longest_common_prefix,
+};
 pub use runner::{GenerationConfig, GenerationStats, LlmRunner};
 pub use safetensors::{SafetensorsDType, SafetensorsReader, SafetensorsTensorInfo, SafetensorsWriter};
 pub use sampler::{Sampler, SamplerConfig};
@@ -181,20 +185,85 @@ impl UnifiedLlmRunner {
         }
     }
 
-    /// Warms up compute pipelines (including `m >= 16` CoopMat Prefill kernels) and GPU P0 boost
-    /// clocks via 2 short 16-token Prefill passes + 2 Decode tokens, then resets KV cache state.
+    pub fn current_pos(&self) -> usize {
+        match self {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::VulkanFast(r) => r.current_pos(),
+            Self::Wgpu(r) => r.current_pos(),
+        }
+    }
+
+    pub fn cached_tokens(&self) -> &[i32] {
+        match self {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::VulkanFast(r) => r.cached_tokens(),
+            Self::Wgpu(r) => r.cached_tokens(),
+        }
+    }
+
+    pub fn has_distributed(&self) -> bool {
+        match self {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::VulkanFast(_) => false,
+            Self::Wgpu(r) => r.has_distributed(),
+        }
+    }
+
+    pub fn uses_coopmat(&self) -> bool {
+        match self {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::VulkanFast(r) => r.uses_coopmat(),
+            Self::Wgpu(_) => false,
+        }
+    }
+
+    pub fn truncate_kv_cache(&mut self, new_len: usize) {
+        match self {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::VulkanFast(r) => r.truncate_kv_cache(new_len),
+            Self::Wgpu(r) => r.truncate_kv_cache(new_len),
+        }
+    }
+
+    pub fn export_kv_snapshot(&self, prefix_len: usize) -> Hc4jResult<KvPrefixSnapshot> {
+        match self {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::VulkanFast(r) => r.export_kv_snapshot(prefix_len),
+            Self::Wgpu(r) => r.export_kv_snapshot(prefix_len),
+        }
+    }
+
+    pub fn restore_kv_snapshot(&mut self, snap: &KvPrefixSnapshot) -> Hc4jResult<()> {
+        match self {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::VulkanFast(r) => r.restore_kv_snapshot(snap),
+            Self::Wgpu(r) => r.restore_kv_snapshot(snap),
+        }
+    }
+
+    /// Warms up compute pipelines (including `Tile64x64`, and when `uses_coopmat()` is true,
+    /// `S = 96` for `Tile64x128`/`Tile128x128` + P0 boost clocks) and 2 Decode tokens, then
+    /// resets KV cache state.
     pub fn warmup(&mut self, bos_token: u32) -> Hc4jResult<()> {
         let warm_len = 16.min(self.max_seq_len()).max(1);
         let warm_prompt = vec![bos_token; warm_len];
+        let warm_coopmat_len = if self.uses_coopmat() && self.max_seq_len() >= 96 {
+            Some(96usize)
+        } else {
+            None
+        };
         let decode_steps = 2.min(self.max_seq_len());
         match self {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             Self::VulkanFast(r) => {
                 if warm_len > 1 {
-                    for _ in 0..2 {
-                        let _ = r.prefill_last(&warm_prompt, 0, true, false)?;
-                        r.reset_kv_cache();
-                    }
+                    let _ = r.prefill_last(&warm_prompt, 0, true, false)?;
+                    r.reset_kv_cache();
+                }
+                if let Some(clen) = warm_coopmat_len {
+                    let coop_prompt = vec![bos_token; clen];
+                    let _ = r.prefill_last(&coop_prompt, 0, true, false)?;
+                    r.reset_kv_cache();
                 }
                 for pos in 0..decode_steps {
                     let _ = r.decode_step(bos_token, pos, true, false)?;
@@ -208,6 +277,11 @@ impl UnifiedLlmRunner {
                         let _ = r.forward_prefill_last(&warm_prompt, 0);
                         r.reset_kv_cache();
                     }
+                }
+                if let Some(clen) = warm_coopmat_len {
+                    let coop_prompt = vec![bos_token; clen];
+                    let _ = r.forward_prefill_last(&coop_prompt, 0);
+                    r.reset_kv_cache();
                 }
                 for pos in 0..decode_steps {
                     let _ = r.forward_token(bos_token, pos);
@@ -229,10 +303,40 @@ impl UnifiedLlmRunner {
     where
         F: FnMut(&str) -> bool,
     {
+        self.reset_kv_cache();
+        self.generate_stream_from_cached(tokenizer, prompt_tokens, 0, cfg, stop_sequences, on_text)
+    }
+
+    pub fn generate_stream_from_cached<F>(
+        &mut self,
+        tokenizer: &Tokenizer,
+        prompt_tokens: &[u32],
+        cached_prefix_len: usize,
+        cfg: &GenerationConfig,
+        stop_sequences: &[String],
+        on_text: F,
+    ) -> Hc4jResult<(String, GenerationStats)>
+    where
+        F: FnMut(&str) -> bool,
+    {
         match self {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
-            Self::VulkanFast(r) => r.generate_stream(tokenizer, prompt_tokens, cfg, stop_sequences, on_text),
-            Self::Wgpu(r) => r.generate_stream(tokenizer, prompt_tokens, cfg, stop_sequences, on_text),
+            Self::VulkanFast(r) => r.generate_stream_from_cached(
+                tokenizer,
+                prompt_tokens,
+                cached_prefix_len,
+                cfg,
+                stop_sequences,
+                on_text,
+            ),
+            Self::Wgpu(r) => r.generate_stream_from_cached(
+                tokenizer,
+                prompt_tokens,
+                cached_prefix_len,
+                cfg,
+                stop_sequences,
+                on_text,
+            ),
         }
     }
 }

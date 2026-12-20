@@ -144,6 +144,130 @@ pub struct DeviceProfileC {
 pub type DeviceProfileInfo = DeviceProfileC;
 
 // ============================================================================
+// BYOK External Memory Export & Custom Kernel Dispatch Types (Milestone X2)
+// ============================================================================
+
+/// OS-native external memory handle kind exported from a Vulkan `CollectiveBuffer`.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ExternalHandleKind {
+    /// Linux `OPAQUE_FD` (NVIDIA CUDA / Vulkan interop).
+    OpaqueFd = 1,
+    /// Linux `DMA_BUF_EXT` (amdgpu / xe / nvdriver interop).
+    DmaBufFd = 2,
+    /// Windows `OPAQUE_WIN32` `HANDLE` (NVIDIA CUDA / DX12 / Vulkan interop).
+    OpaqueWin32 = 3,
+}
+
+impl ExternalHandleKind {
+    pub fn from_code(code: u32) -> Hc4jResult<Option<Self>> {
+        match code {
+            0 => Ok(None),
+            1 => Ok(Some(Self::OpaqueFd)),
+            2 => Ok(Some(Self::DmaBufFd)),
+            3 => Ok(Some(Self::OpaqueWin32)),
+            _ => Err(Hc4jError::InvalidParam("unknown external handle kind code")),
+        }
+    }
+}
+
+/// Parameter passing convention for raw SPIR-V BYOK compute shaders.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SpirvParamMode {
+    /// `@binding(buf_count)` uniform buffer (matches WGSL BYOK convention).
+    UniformBinding = 0,
+    /// `vkCmdPushConstants` (up to `128` bytes, zero uniform buffer overhead).
+    PushConstants = 1,
+}
+
+impl SpirvParamMode {
+    pub fn from_code(code: u32) -> Hc4jResult<Self> {
+        match code {
+            0 => Ok(Self::UniformBinding),
+            1 => Ok(Self::PushConstants),
+            _ => Err(Hc4jError::InvalidParam("unknown SpirvParamMode code")),
+        }
+    }
+}
+
+/// RAII wrapper around an OS external memory handle exported from a Vulkan `CollectiveBuffer`.
+///
+/// Closes the underlying fd/`HANDLE` on [`Drop`] unless ownership was transferred via
+/// [`ExportedMemoryHandle::into_raw`] (e.g., when Linux CUDA `cuImportExternalMemory` takes ownership).
+#[derive(Debug)]
+pub struct ExportedMemoryHandle {
+    pub kind: ExternalHandleKind,
+    pub raw_handle: u64,
+    pub alloc_size: u64,
+    pub logical_bytes: u64,
+    pub dedicated: bool,
+    pub device_uuid: [u8; 16],
+    pub vendor_id: u32,
+    owned: bool,
+}
+
+impl ExportedMemoryHandle {
+    /// Constructs an owning [`ExportedMemoryHandle`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_owned(
+        kind: ExternalHandleKind,
+        raw_handle: u64,
+        alloc_size: u64,
+        logical_bytes: u64,
+        dedicated: bool,
+        device_uuid: [u8; 16],
+        vendor_id: u32,
+    ) -> Self {
+        Self {
+            kind,
+            raw_handle,
+            alloc_size,
+            logical_bytes,
+            dedicated,
+            device_uuid,
+            vendor_id,
+            owned: true,
+        }
+    }
+
+    /// Transfers ownership of the raw OS handle to the caller without closing it on [`Drop`].
+    pub fn into_raw(mut self) -> u64 {
+        self.owned = false;
+        self.raw_handle
+    }
+}
+
+impl Drop for ExportedMemoryHandle {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        self.owned = false;
+        #[cfg(target_os = "linux")]
+        {
+            if (self.raw_handle as i32) >= 0 {
+                // SAFETY: `self.raw_handle` is a valid owned POSIX file descriptor.
+                unsafe {
+                    libc::close(self.raw_handle as i32);
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if self.raw_handle != 0 {
+                // SAFETY: `self.raw_handle` is a valid owned Win32 HANDLE.
+                unsafe {
+                    windows_sys::Win32::Foundation::CloseHandle(
+                        self.raw_handle as windows_sys::Win32::Foundation::HANDLE,
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
 // CollectiveBackend trait
 // ============================================================================
 
@@ -276,6 +400,51 @@ pub trait CollectiveBackend: Send + Sync {
     fn device_profiles(&self) -> &[DeviceProfileC];
     fn ring_order(&self) -> &[u32];
     fn islands(&self) -> &[super::planner::IslandInfo];
+
+    // Milestone X2: BYOK Zero-Copy External Memory Export & Custom Kernel Dispatch
+    fn device_supports_external_export(&self, _rank: usize) -> bool {
+        false
+    }
+
+    fn export_buffer_handle(
+        &self,
+        _buffer_id: u64,
+        _preferred: Option<ExternalHandleKind>,
+    ) -> Hc4jResult<ExportedMemoryHandle> {
+        Err(Hc4jError::Unsupported(
+            "external memory export requires vulkan-p2p backend",
+        ))
+    }
+
+    fn dispatch_custom_wgsl(
+        &self,
+        _rank: usize,
+        _wgsl_source: &str,
+        _entry_point: &str,
+        _buffers: &[u64],
+        _params: &[u8],
+        _grid: [u32; 3],
+    ) -> Hc4jResult<()> {
+        Err(Hc4jError::Unsupported(
+            "custom WGSL dispatch is not implemented for this backend",
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_custom_spirv(
+        &self,
+        _rank: usize,
+        _spirv_words: &[u32],
+        _entry_point: &str,
+        _buffers: &[u64],
+        _params: &[u8],
+        _param_mode: SpirvParamMode,
+        _grid: [u32; 3],
+    ) -> Hc4jResult<()> {
+        Err(Hc4jError::Unsupported(
+            "raw SPIR-V dispatch requires vulkan-p2p backend; supply fallback_wgsl",
+        ))
+    }
 }
 
 #[cfg(test)]

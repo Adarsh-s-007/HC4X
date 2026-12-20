@@ -7,13 +7,13 @@ Welcome to the contributor docs for **`hc4x`** ([CH-Abhinav/HC4X](https://github
 | Component | Path | Purpose |
 | :--- | :--- | :--- |
 | **Rust Core Engine (`hc4rs`)** | [`native/core/`](../../native/core/) | Pure safe Rust GPU engine (`wgpu 30`, `ash 0.38`, `naga 30`), 3-tier memory manager, WGSL/SPIR-V kernels, Vulkan P2P collectives, CPU AVX2 kernels, Exact Theorems 1–4 optimizer |
-| **C-ABI Shared Library (`hc4x-ffi`)** | [`native/ffi/`](../../native/ffi/) | Panic-guarded `cdylib` (`hc4j.dll` / `libhc4j.so` / `libhc4j.dylib`) exporting all **119** C-ABI entry points |
-| **Canonical C99 Header** | [`native/include/hc4x.h`](../../native/include/hc4x.h) | Canonical contract for all **119** C-ABI signatures and **13** `#[repr(C)]` structs |
+| **C-ABI Shared Library (`hc4x-ffi`)** | [`native/ffi/`](../../native/ffi/) | Panic-guarded `cdylib` (`hc4j.dll` / `libhc4j.so` / `libhc4j.dylib`) exporting all **123** C-ABI entry points |
+| **Canonical C99 Header** | [`native/include/hc4x.h`](../../native/include/hc4x.h) | Canonical contract for all **123** C-ABI signatures and **14** `#[repr(C)]` structs |
 | **Native Rust LLM (`hc4x-llm`)** | [`native/llm/`](../../native/llm/) | Zero-extra-dep LLM inference engine (`Llama`, `Qwen2`, `Qwen3`, `Mistral`, `Gemma`, GGUF v2/v3 + Safetensors) |
 | **Standalone CLI (`hc4x-cli`)** | [`native/cli/`](../../native/cli/) | `hc4x` binary (`run`, OpenAI HTTP `serve`, `bench`, `info`, `hf://` pulls) |
 | **Java 25 Flagship Runtime (`hc4j`)** | [`core/`](../../core/), [`examples/`](../../examples/), [`benchmarks/`](../../benchmarks/) | Strict 5-package JPMS `java.base`-only SDK over Panama FFM, `GpuScope`, `DistributedExecutor`, `.safetensors` runner, and JMH benchmarks |
 | **Python Thin SDK (`hc4py`)** | [`sdks/python/`](../../sdks/python/) | Zero-required-dependency Python 3.10+ `ctypes` wrapper with optional zero-copy NumPy bridge |
-| **SDK Authoring Guide** | [`sdk-authoring-guide.md`](sdk-authoring-guide.md) | Two-path SDK architecture, complete 119-symbol C-ABI reference, invariants, and starter blueprints |
+| **SDK Authoring Guide** | [`sdk-authoring-guide.md`](sdk-authoring-guide.md) | Two-path SDK architecture, complete 123-symbol C-ABI reference, invariants, and starter blueprints |
 
 ## Quick Verification Commands
 

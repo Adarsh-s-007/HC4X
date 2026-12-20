@@ -18,6 +18,7 @@ from ._ffi import (
     InvalidParamError,
     IslandHeaderC,
     LinkInfo,
+    PolymorphicKernelDescC,
     check_status,
     get_library,
 )
@@ -44,6 +45,63 @@ class Transport(Enum):
     HOST_STAGED = 0
     PEER_TO_PEER = 1
     HOST_SHARED_DMA = 2
+
+
+class KernelTarget(Enum):
+    """Execution target chosen for a polymorphic ``ClusterKernel``."""
+
+    CUDA_PTX = 0
+    VULKAN_SPIRV = 1
+    PORTABLE_WGSL = 2
+
+
+class SpirvParamMode(Enum):
+    """Parameter-passing convention for raw SPIR-V BYOK compute shaders."""
+
+    UNIFORM_BINDING = 0
+    PUSH_CONSTANTS = 1
+
+
+class ClusterKernel:
+    """Polymorphic multi-vendor BYOK compute kernel descriptor with fluent builder methods."""
+
+    def __init__(self, name: str) -> None:
+        if not name or not name.strip():
+            raise InvalidParamError("ClusterKernel name must not be empty")
+        self.name = name
+        self.nvidia_ptx: tuple[str, str] | None = None
+        self.vulkan_spirv: tuple[list[int], str, SpirvParamMode] | None = None
+        self.fallback_wgsl_target: tuple[str, str] | None = None
+        self.cuda_block_dims: tuple[int, int, int] = (256, 1, 1)
+
+    def on_nvidia_ptx(self, ptx_source: str, entry_point: str) -> ClusterKernel:
+        if not ptx_source or not entry_point:
+            raise InvalidParamError("PTX source and entry point must not be empty")
+        self.nvidia_ptx = (ptx_source, entry_point)
+        return self
+
+    def cuda_block_dim(self, x: int, y: int = 1, z: int = 1) -> ClusterKernel:
+        if x <= 0 or y <= 0 or z <= 0 or x * y * z > 1024:
+            raise InvalidParamError(f"cuda_block_dim must be positive with <= 1024 threads, got {(x, y, z)}")
+        self.cuda_block_dims = (int(x), int(y), int(z))
+        return self
+
+    def on_vulkan_spirv(
+        self,
+        spirv_words: Sequence[int],
+        entry_point: str,
+        mode: SpirvParamMode = SpirvParamMode.UNIFORM_BINDING,
+    ) -> ClusterKernel:
+        if not spirv_words or not entry_point:
+            raise InvalidParamError("SPIR-V words and entry point must not be empty")
+        self.vulkan_spirv = ([int(w) & 0xFFFFFFFF for w in spirv_words], entry_point, mode)
+        return self
+
+    def fallback_wgsl(self, wgsl_source: str, entry_point: str) -> ClusterKernel:
+        if not wgsl_source or not entry_point:
+            raise InvalidParamError("WGSL source and entry point must not be empty")
+        self.fallback_wgsl_target = (wgsl_source, entry_point)
+        return self
 
 
 @dataclass(frozen=True)
@@ -429,6 +487,159 @@ class Collective:
             "hc4j_collective_elem_mul",
             self._lib,
         )
+
+    def dispatch_wgsl(
+        self,
+        rank: int,
+        wgsl_source: str,
+        entry_point: str,
+        buffers: Sequence[CollectiveBuffer],
+        params: bytes | bytearray = b"",
+        grid: tuple[int, int, int] = (1, 1, 1),
+    ) -> None:
+        self.ensure_open()
+        if not buffers:
+            raise InvalidParamError("dispatch_wgsl requires at least 1 buffer")
+        wgsl_b = wgsl_source.encode("utf-8")
+        entry_b = entry_point.encode("utf-8")
+        buf_arr = (ctypes.c_uint64 * len(buffers))(*[b.handle for b in buffers])
+        wgsl_buf = ctypes.create_string_buffer(wgsl_b, len(wgsl_b))
+        entry_buf = ctypes.create_string_buffer(entry_b, len(entry_b))
+        param_bytes = bytes(params)
+        param_buf = ctypes.create_string_buffer(param_bytes, len(param_bytes)) if param_bytes else None
+        gx, gy, gz = (int(grid[0]), int(grid[1]), int(grid[2]))
+        check_status(
+            self._lib.hc4j_collective_dispatch_wgsl(
+                self._handle,
+                int(rank),
+                wgsl_buf,
+                len(wgsl_b),
+                entry_buf,
+                len(entry_b),
+                buf_arr,
+                len(buffers),
+                param_buf,
+                len(param_bytes),
+                gx,
+                gy,
+                gz,
+            ),
+            "hc4j_collective_dispatch_wgsl",
+            self._lib,
+        )
+
+    def dispatch_spirv(
+        self,
+        rank: int,
+        spirv_words: Sequence[int],
+        entry_point: str,
+        buffers: Sequence[CollectiveBuffer],
+        params: bytes | bytearray = b"",
+        param_mode: SpirvParamMode = SpirvParamMode.UNIFORM_BINDING,
+        grid: tuple[int, int, int] = (1, 1, 1),
+    ) -> None:
+        self.ensure_open()
+        if not spirv_words:
+            raise InvalidParamError("dispatch_spirv requires non-empty spirv_words")
+        if not buffers:
+            raise InvalidParamError("dispatch_spirv requires at least 1 buffer")
+        spv_arr = (ctypes.c_uint32 * len(spirv_words))(*[int(w) & 0xFFFFFFFF for w in spirv_words])
+        entry_b = entry_point.encode("utf-8")
+        entry_buf = ctypes.create_string_buffer(entry_b, len(entry_b))
+        buf_arr = (ctypes.c_uint64 * len(buffers))(*[b.handle for b in buffers])
+        param_bytes = bytes(params)
+        param_buf = ctypes.create_string_buffer(param_bytes, len(param_bytes)) if param_bytes else None
+        gx, gy, gz = (int(grid[0]), int(grid[1]), int(grid[2]))
+        check_status(
+            self._lib.hc4j_collective_dispatch_spirv(
+                self._handle,
+                int(rank),
+                spv_arr,
+                len(spirv_words),
+                entry_buf,
+                len(entry_b),
+                buf_arr,
+                len(buffers),
+                param_buf,
+                len(param_bytes),
+                int(param_mode.value),
+                gx,
+                gy,
+                gz,
+            ),
+            "hc4j_collective_dispatch_spirv",
+            self._lib,
+        )
+
+    def execute_kernel(
+        self,
+        rank: int,
+        kernel: ClusterKernel,
+        buffers: Sequence[CollectiveBuffer],
+        params: bytes | bytearray = b"",
+        grid: tuple[int, int, int] = (1, 1, 1),
+    ) -> KernelTarget:
+        self.ensure_open()
+        if not buffers:
+            raise InvalidParamError("execute_kernel requires at least 1 buffer")
+        desc = PolymorphicKernelDescC()
+        pinned: list[Any] = []
+        if kernel.nvidia_ptx is not None:
+            ptx_b = kernel.nvidia_ptx[0].encode("utf-8")
+            ent_b = kernel.nvidia_ptx[1].encode("utf-8")
+            ptx_buf = ctypes.create_string_buffer(ptx_b, len(ptx_b))
+            ent_buf = ctypes.create_string_buffer(ent_b, len(ent_b))
+            pinned.extend([ptx_buf, ent_buf])
+            desc.ptx_ptr = ctypes.cast(ptx_buf, ctypes.c_void_p)
+            desc.ptx_len = len(ptx_b)
+            desc.ptx_entry_ptr = ctypes.cast(ent_buf, ctypes.c_void_p)
+            desc.ptx_entry_len = len(ent_b)
+        if kernel.vulkan_spirv is not None:
+            words, ent_s, mode = kernel.vulkan_spirv
+            spv_arr = (ctypes.c_uint32 * len(words))(*words)
+            ent_b = ent_s.encode("utf-8")
+            ent_buf = ctypes.create_string_buffer(ent_b, len(ent_b))
+            pinned.extend([spv_arr, ent_buf])
+            desc.spv_ptr = ctypes.cast(spv_arr, ctypes.c_void_p)
+            desc.spv_word_count = len(words)
+            desc.spv_entry_ptr = ctypes.cast(ent_buf, ctypes.c_void_p)
+            desc.spv_entry_len = len(ent_b)
+            desc.spv_param_mode = int(mode.value)
+        if kernel.fallback_wgsl_target is not None:
+            wgsl_b = kernel.fallback_wgsl_target[0].encode("utf-8")
+            ent_b = kernel.fallback_wgsl_target[1].encode("utf-8")
+            wgsl_buf = ctypes.create_string_buffer(wgsl_b, len(wgsl_b))
+            ent_buf = ctypes.create_string_buffer(ent_b, len(ent_b))
+            pinned.extend([wgsl_buf, ent_buf])
+            desc.wgsl_ptr = ctypes.cast(wgsl_buf, ctypes.c_void_p)
+            desc.wgsl_len = len(wgsl_b)
+            desc.wgsl_entry_ptr = ctypes.cast(ent_buf, ctypes.c_void_p)
+            desc.wgsl_entry_len = len(ent_b)
+        desc.cuda_block_x, desc.cuda_block_y, desc.cuda_block_z = kernel.cuda_block_dims
+
+        buf_arr = (ctypes.c_uint64 * len(buffers))(*[b.handle for b in buffers])
+        param_bytes = bytes(params)
+        param_buf = ctypes.create_string_buffer(param_bytes, len(param_bytes)) if param_bytes else None
+        out_target = ctypes.c_uint32(0)
+        gx, gy, gz = (int(grid[0]), int(grid[1]), int(grid[2]))
+        check_status(
+            self._lib.hc4j_collective_execute_kernel(
+                self._handle,
+                int(rank),
+                ctypes.byref(desc),
+                buf_arr,
+                len(buffers),
+                param_buf,
+                len(param_bytes),
+                gx,
+                gy,
+                gz,
+                ctypes.byref(out_target),
+            ),
+            "hc4j_collective_execute_kernel",
+            self._lib,
+        )
+        return KernelTarget(int(out_target.value))
 
 
 def merge_split_kv(

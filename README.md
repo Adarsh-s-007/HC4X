@@ -26,7 +26,7 @@
 - **Never-OOM 3-Tier Memory & Exact Convex Optimizer:** Automatically keep large models and intermediate tensors running when VRAM fills up.  
   *Under the hood:* Lock-free VRAM → Host RAM → auto-detecting Disk spill allocator with epoch quarantine, paired with Exact Theorems 1–4 ($O(N^2 2^N)$ bottleneck-TSP, MST island dendrogram, 3-tier convex spill with Host CPU node + $O(m \log m)$ minimax, and Zero-Waste Split-KV Straggler Reclamation).
 - **Zero-Runtime GGUF + Safetensors Inference:** Serve local or HuggingFace (`hf://`) Llama 3, Qwen2.5, Qwen3, Mistral, and Dense Gemma models directly from one native binary (`hc4x run` / `hc4x serve`).
-- **Two-Tier Multi-Language Ecosystem:** Tier-1 Rust (`hc4rs`) and Java 25 (`hc4j`, strictly `java.base`-only JPMS) runtimes paired with Tier-2 Python (`hc4py`) and community SDKs bound cleanly over 119 panic-guarded C99 functions in `native/include/hc4x.h`.
+- **Two-Tier Multi-Language Ecosystem:** Tier-1 Rust (`hc4rs`) and Java 25 (`hc4j`, strictly `java.base`-only JPMS) runtimes paired with Tier-2 Python (`hc4py`) and community SDKs bound cleanly over 123 panic-guarded C99 functions in `native/include/hc4x.h`.
 
 > Want the 5-minute guided walkthrough with visual diagrams? Read **[How `hc4x` Works](docs/guide/how-hc4x-works.md)**.
 
@@ -188,7 +188,7 @@ flowchart TB
         PY["hc4py Python 3.10+ SDK<br/>(ctypes + NumPy interop)"]
     end
 
-    ABI["native/ffi -> native/include/hc4x.h<br/>119 Panic-Guarded C99 Functions · 13 Structs"]
+    ABI["native/ffi -> native/include/hc4x.h<br/>123 Panic-Guarded C99 Functions · 14 Structs"]
 
     subgraph Core["native/core (hc4rs Core Engine — Dual Execution Paths)"]
         VF["Bare-Metal ash Vulkan-Fast<br/>Single-VkCommandBuffer · OpSDot dp4a GEMV<br/>Pure-Rust VK_KHR_cooperative_matrix Q4_K/F16"]

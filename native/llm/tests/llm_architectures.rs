@@ -1992,3 +1992,115 @@ fn zero_vram_leak_f16_kv_and_distributed_runner_drop() {
     let _ = fs::remove_file(&path);
 }
 
+
+#[test]
+fn prefix_kv_reuse_and_host_snapshot_matches_full_prefill() {
+    use hc4x_llm::{LlmBackend, PrefixCache, PrefixSource, SamplerConfig, UnifiedLlmRunner};
+
+    let mut path = std::env::temp_dir();
+    path.push("hc4x_test_prefix_kv_reuse.gguf");
+
+    let (embd_bytes, _) = make_deterministic_q6_k(VOCAB, HIDDEN, 9100);
+    let (out_norm_f32, _) = make_deterministic_vec_f32(HIDDEN, 1.0, 0.1, 9200);
+    let l0 = build_synth_layer_quant(9300);
+
+    let mut w = GgufWriter::new();
+    w.set_metadata("general.architecture", GgufValue::String("qwen2".into()));
+    w.set_metadata("qwen2.vocab_size", GgufValue::U32(VOCAB as u32));
+    w.set_metadata("qwen2.embedding_length", GgufValue::U32(HIDDEN as u32));
+    w.set_metadata("qwen2.feed_forward_length", GgufValue::U32(INTER as u32));
+    w.set_metadata("qwen2.block_count", GgufValue::U32(1));
+    w.set_metadata("qwen2.attention.head_count", GgufValue::U32(HEADS as u32));
+    w.set_metadata("qwen2.attention.head_count_kv", GgufValue::U32(KV_HEADS as u32));
+    w.set_metadata("qwen2.attention.key_length", GgufValue::U32(HEAD_DIM as u32));
+    w.set_metadata("qwen2.attention.layer_norm_rms_epsilon", GgufValue::F32(EPS));
+    w.set_metadata("qwen2.rope.freq_base", GgufValue::F32(100_000.0));
+    w.set_metadata("qwen2.context_length", GgufValue::U32(64));
+    write_simple_gpt2_gguf_tokenizer(&mut w);
+    w.add_quantized("token_embd.weight", &[VOCAB, HIDDEN], QuantType::Q6_K, embd_bytes).unwrap();
+    w.add_f32("output_norm.weight", &[HIDDEN], &out_norm_f32).unwrap();
+    w.add_f32("blk.0.attn_norm.weight", &[HIDDEN], &l0.attn_norm_f32).unwrap();
+    w.add_quantized("blk.0.attn_q.weight", &[HIDDEN, HIDDEN], QuantType::Q4_K, l0.q_bytes.clone()).unwrap();
+    w.add_quantized("blk.0.attn_k.weight", &[KV_HEADS * HEAD_DIM, HIDDEN], QuantType::Q4_K, l0.k_bytes.clone()).unwrap();
+    w.add_quantized("blk.0.attn_v.weight", &[KV_HEADS * HEAD_DIM, HIDDEN], QuantType::Q4_K, l0.v_bytes.clone()).unwrap();
+    w.add_quantized("blk.0.attn_output.weight", &[HIDDEN, HIDDEN], QuantType::Q4_K, l0.o_bytes.clone()).unwrap();
+    w.add_f32("blk.0.ffn_norm.weight", &[HIDDEN], &l0.ffn_norm_f32).unwrap();
+    w.add_quantized("blk.0.ffn_gate.weight", &[INTER, HIDDEN], QuantType::Q4_K, l0.gate_bytes.clone()).unwrap();
+    w.add_quantized("blk.0.ffn_up.weight", &[INTER, HIDDEN], QuantType::Q4_K, l0.up_bytes.clone()).unwrap();
+    w.add_quantized("blk.0.ffn_down.weight", &[HIDDEN, INTER], QuantType::Q4_K, l0.down_bytes.clone()).unwrap();
+    w.write_to_file(&path).unwrap();
+
+    let prompt_full: Vec<u32> = vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+    let prompt_branch: Vec<u32> = vec![2, 3, 4, 5, 6, 7, 8, 9, 14, 15];
+    let prompt_other: Vec<u32> = vec![15, 14, 13, 12, 11, 10, 9, 8, 7, 6];
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 4,
+        sampler: SamplerConfig::default(),
+        stop_token_ids: Vec::new(),
+        enable_auto_morph: false,
+        distributed_ranks: None,
+        host_cpu: HostCpuProfile::disabled(),
+        profile: false,
+    };
+
+    let mut backends = vec![LlmBackend::Wgpu];
+    if hc4rs::vulkan_fast::is_available() {
+        backends.push(LlmBackend::VulkanFast);
+    }
+
+    for backend in backends {
+        let (mut runner, tok, _, _, label) =
+            UnifiedLlmRunner::load_with_dtype(&path, DType::F32, 64, DType::F16, backend, None)
+                .unwrap();
+
+        // 1. Cold full prefill reference
+        let (ref_text, ref_stats) = runner
+            .generate_stream(&tok, &prompt_full, &gen_cfg, &[], |_| true)
+            .unwrap();
+        assert_eq!(ref_stats.cached_prompt_tokens, 0);
+        assert_eq!(ref_stats.prefill_new_tokens, prompt_full.len());
+
+        // 2. Branch sharing 8-token prefix -> ActiveVram O(1) truncation!
+        let mut cache = PrefixCache::new(2, 64 * 1024 * 1024).with_thresholds(4, 4);
+        let pm1 = cache.prepare_prompt(&mut runner, &prompt_branch).unwrap();
+        assert_eq!(pm1.source, PrefixSource::ActiveVram);
+        assert_eq!(pm1.reused_tokens, 8);
+        let _ = runner
+            .generate_stream_from_cached(&tok, &prompt_branch, pm1.new_tokens_start, &gen_cfg, &[], |_| true)
+            .unwrap();
+        cache.save_prompt_prefix(&runner, &prompt_branch[..8]);
+        assert_eq!(cache.slot_count(), 1);
+
+        // 3. Re-query full prompt -> ActiveVram reuse of 8-token prefix!
+        let pm2 = cache.prepare_prompt(&mut runner, &prompt_full).unwrap();
+        assert_eq!(pm2.source, PrefixSource::ActiveVram);
+        assert_eq!(pm2.reused_tokens, 8);
+        let (reuse_text, reuse_stats) = runner
+            .generate_stream_from_cached(&tok, &prompt_full, pm2.new_tokens_start, &gen_cfg, &[], |_| true)
+            .unwrap();
+        assert_eq!(reuse_stats.cached_prompt_tokens, 8);
+        assert_eq!(reuse_stats.prefill_new_tokens, 4);
+        assert_eq!(reuse_stats.tokens, ref_stats.tokens, "{label} ActiveVram tokens diverged");
+        assert_eq!(reuse_text, ref_text, "{label} ActiveVram text diverged");
+
+        // 4. Overwrite active VRAM with completely unrelated prompt, then restore from HostSlot!
+        let pm_other = cache.prepare_prompt(&mut runner, &prompt_other).unwrap();
+        assert_eq!(pm_other.source, PrefixSource::None);
+        let _ = runner
+            .generate_stream_from_cached(&tok, &prompt_other, pm_other.new_tokens_start, &gen_cfg, &[], |_| true)
+            .unwrap();
+
+        let pm3 = cache.prepare_prompt(&mut runner, &prompt_full).unwrap();
+        assert_eq!(pm3.source, PrefixSource::HostSlot, "{label} expected HostSlot restore");
+        assert_eq!(pm3.reused_tokens, 8);
+        let (slot_text, slot_stats) = runner
+            .generate_stream_from_cached(&tok, &prompt_full, pm3.new_tokens_start, &gen_cfg, &[], |_| true)
+            .unwrap();
+        assert_eq!(slot_stats.cached_prompt_tokens, 8);
+        assert_eq!(slot_stats.prefill_new_tokens, 4);
+        assert_eq!(slot_stats.tokens, ref_stats.tokens, "{label} HostSlot tokens diverged");
+        assert_eq!(slot_text, ref_text, "{label} HostSlot text diverged");
+    }
+
+    let _ = fs::remove_file(&path);
+}

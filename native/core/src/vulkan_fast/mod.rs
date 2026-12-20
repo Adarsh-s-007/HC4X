@@ -399,10 +399,34 @@ impl VulkanFastDevice {
         self.upload_buf_bytes(dst, bytemuck::cast_slice(data))
     }
 
-    /// Downloads `byte_len` bytes from `src` to a host `Vec<u8>`.
-    pub fn download_bytes(&self, src: &FastBuf, byte_len: usize) -> Hc4jResult<Vec<u8>> {
-        if (byte_len as u64) > src.size {
-            return Err(Hc4jError::InvalidParam("download_bytes exceeds source buffer"));
+    /// Uploads raw bytes into a `DEVICE_LOCAL` `FastBuf` starting at `dst_offset`.
+    pub fn upload_buf_bytes_at(&self, dst: &FastBuf, dst_offset: u64, data: &[u8]) -> Hc4jResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if dst_offset.saturating_add(data.len() as u64) > dst.size {
+            return Err(Hc4jError::InvalidParam("upload_buf_bytes_at exceeds destination buffer"));
+        }
+        let mut off = 0usize;
+        while off < data.len() {
+            let chunk = (data.len() - off).min(STAGING_CHUNK_BYTES);
+            self.staging_host.write_host_bytes(&data[off..off + chunk])?;
+            self.submit_copy_raw(
+                self.staging_host.buffer,
+                0,
+                dst.buffer,
+                dst_offset + off as u64,
+                chunk as u64,
+            )?;
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    /// Downloads `byte_len` bytes starting at `src_offset` from `src` to a host `Vec<u8>`.
+    pub fn download_bytes_at(&self, src: &FastBuf, src_offset: u64, byte_len: usize) -> Hc4jResult<Vec<u8>> {
+        if src_offset.saturating_add(byte_len as u64) > src.size {
+            return Err(Hc4jError::InvalidParam("download_bytes_at exceeds source buffer"));
         }
         let mut out = vec![0u8; byte_len];
         let mut off = 0usize;
@@ -410,7 +434,7 @@ impl VulkanFastDevice {
             let chunk = (byte_len - off).min(STAGING_CHUNK_BYTES);
             self.submit_copy_raw(
                 src.buffer,
-                off as u64,
+                src_offset + off as u64,
                 self.staging_host.buffer,
                 0,
                 chunk as u64,
@@ -419,6 +443,11 @@ impl VulkanFastDevice {
             off += chunk;
         }
         Ok(out)
+    }
+
+    /// Downloads `byte_len` bytes from `src` to a host `Vec<u8>`.
+    pub fn download_bytes(&self, src: &FastBuf, byte_len: usize) -> Hc4jResult<Vec<u8>> {
+        self.download_bytes_at(src, 0, byte_len)
     }
 
     /// Downloads `count` `f32` elements from `src`.
