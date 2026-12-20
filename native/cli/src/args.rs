@@ -63,6 +63,10 @@ pub struct ServeArgs {
     pub chat_template: ChatTemplateArg,
     pub distributed: Option<u32>,
     pub backend: Option<LlmBackend>,
+    pub prefix_slots: usize,
+    pub prefix_cache_mb: usize,
+    pub no_prefix_cache: bool,
+    pub api_key: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,7 +97,7 @@ USAGE:
 
 COMMANDS:
   run <model>       Run inference (one-shot --prompt or interactive multi-turn REPL)
-  serve <model>     Start OpenAI-compatible HTTP/1.1 API server (/v1/chat/completions)
+  serve <model>     Start OpenAI-compatible HTTP/1.1 API server (/v1/chat/completions, /v1/completions, /metrics)
   bench             Run single-GPU & multi-GPU benchmarks + generate HARDWARE.md row
   info              Probe GPU adapter, backend, capabilities, and memory budget
 
@@ -288,6 +292,10 @@ fn parse_serve(args: &[&str]) -> Result<ServeArgs, String> {
         chat_template: ChatTemplateArg::Auto,
         distributed: None,
         backend: None,
+        prefix_slots: 4,
+        prefix_cache_mb: 512,
+        no_prefix_cache: false,
+        api_key: None,
     };
 
     let mut i = 0usize;
@@ -321,6 +329,16 @@ fn parse_serve(args: &[&str]) -> Result<ServeArgs, String> {
                 let v = take_value(args, &mut i, a)?;
                 out.backend = Some(LlmBackend::parse(v)?);
             }
+            "--prefix-slots" => {
+                let v = take_value(args, &mut i, a)?;
+                out.prefix_slots = v.parse().map_err(|_| format!("invalid --prefix-slots: {v}"))?;
+            }
+            "--prefix-cache-mb" => {
+                let v = take_value(args, &mut i, a)?;
+                out.prefix_cache_mb = v.parse().map_err(|_| format!("invalid --prefix-cache-mb: {v}"))?;
+            }
+            "--no-prefix-cache" => out.no_prefix_cache = true,
+            "--api-key" => out.api_key = Some(take_value(args, &mut i, a)?.to_owned()),
             _ if a.starts_with('-') => return Err(format!("unknown flag for `serve`: {a}")),
             _ => {
                 if model.is_some() {
@@ -333,6 +351,12 @@ fn parse_serve(args: &[&str]) -> Result<ServeArgs, String> {
     }
 
     out.model = model.ok_or_else(|| "usage: hc4x serve <model> [OPTIONS]".to_owned())?;
+    if out.api_key.is_none()
+        && let Ok(env_key) = std::env::var("HC4X_API_KEY")
+        && !env_key.is_empty()
+    {
+        out.api_key = Some(env_key);
+    }
     Ok(out)
 }
 
@@ -406,13 +430,34 @@ mod tests {
         assert_eq!(r2.chat_template, ChatTemplateArg::Raw);
         assert_eq!(r2.kv_dtype, DType::F32);
 
-        let s = match parse_args(&["serve", "./dir", "--host", "0.0.0.0", "--port", "9090", "--kv-dtype", "f16"]).unwrap() {
+        let s = match parse_args(&[
+            "serve",
+            "./dir",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "9090",
+            "--kv-dtype",
+            "f16",
+            "--prefix-slots",
+            "8",
+            "--prefix-cache-mb",
+            "256",
+            "--api-key",
+            "tok123",
+        ])
+        .unwrap()
+        {
             CliAction::Serve(s) => s,
             other => panic!("unexpected: {other:?}"),
         };
         assert_eq!(s.host, "0.0.0.0");
         assert_eq!(s.port, 9090);
         assert_eq!(s.kv_dtype, DType::F16);
+        assert_eq!(s.prefix_slots, 8);
+        assert_eq!(s.prefix_cache_mb, 256);
+        assert!(!s.no_prefix_cache);
+        assert_eq!(s.api_key.as_deref(), Some("tok123"));
 
         let b = match parse_args(&["bench", "--quick", "--json", "--ranks", "2", "--include-cpu"]).unwrap() {
             CliAction::Bench(b) => b,

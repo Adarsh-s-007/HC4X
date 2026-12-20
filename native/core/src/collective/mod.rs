@@ -26,6 +26,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::engine::error::{Hc4jError, Hc4jResult};
 
+/// Returns `true` when the dynamic `libcuda.so.1` / `nvcuda.dll` PTX plugin is available.
+pub fn is_cuda_ptx_available() -> bool {
+    cuda_plugin::is_available()
+}
+
 /// Opens a collective backend instance with `ranks` devices (safe public entry point).
 pub fn open_backend(ranks: u32) -> Hc4jResult<u64> {
     if ranks == 0 {

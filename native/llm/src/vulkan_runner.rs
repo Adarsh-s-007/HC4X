@@ -20,6 +20,7 @@ use hc4rs::{DType, Hc4jError, Hc4jResult};
 
 use crate::chat::ChatTemplate;
 use crate::config::{ModelArch, ModelConfig};
+use crate::prefix_cache::KvPrefixSnapshot;
 use crate::runner::{GenerationConfig, GenerationStats};
 use crate::safetensors::{SafetensorsDType, SafetensorsReader};
 use crate::sampler::Sampler;
@@ -224,6 +225,7 @@ pub struct VulkanFastRunner {
     kv_dtype: DType,
     max_seq_len: usize,
     cur_pos: usize,
+    cached_tokens: Vec<i32>,
 
     // Weights
     embed_kind: EmbedKind,
@@ -1418,6 +1420,7 @@ impl VulkanFastRunner {
             kv_dtype: eff_kv,
             max_seq_len: cap,
             cur_pos: 0,
+            cached_tokens: Vec::new(),
             embed_kind,
             embed_buf,
             _weight_keepalive: vec![output_norm],
@@ -1486,6 +1489,112 @@ impl VulkanFastRunner {
         self.cur_pos
     }
 
+    pub fn cached_tokens(&self) -> &[i32] {
+        &self.cached_tokens
+    }
+
+    pub fn uses_coopmat(&self) -> bool {
+        self.dev.has_coopmat_gemm()
+    }
+
+    /// Truncates the active KV-cache cursor in $O(1)$ without reallocating or copying VRAM.
+    pub fn truncate_kv_cache(&mut self, new_len: usize) {
+        let clamped = new_len.min(self.cur_pos);
+        self.cur_pos = clamped;
+        self.cached_tokens.truncate(clamped);
+    }
+
+    /// Exports a tightly packed host-RAM snapshot of KV prefix `[0..prefix_len]`
+    /// (reading strictly the active head slices without copying unused `max_seq_len` tail).
+    pub fn export_kv_snapshot(&self, prefix_len: usize) -> Hc4jResult<KvPrefixSnapshot> {
+        if prefix_len > self.cur_pos || prefix_len > self.cached_tokens.len() {
+            return Err(Hc4jError::InvalidParam(
+                "export_kv_snapshot prefix_len exceeds populated KV cache",
+            ));
+        }
+        let elem_bytes = self.kv_dtype.byte_size();
+        let nkv = self.config.num_key_value_heads;
+        let hd = self.config.head_dim;
+        let head_pitch = self.max_seq_len * hd * elem_bytes;
+        let slice_bytes = prefix_len * hd * elem_bytes;
+
+        let mut k_layers = Vec::with_capacity(self.k_caches.len());
+        let mut v_layers = Vec::with_capacity(self.v_caches.len());
+        for (k_buf, v_buf) in self.k_caches.iter().zip(self.v_caches.iter()) {
+            let mut k_packed = Vec::with_capacity(nkv * slice_bytes);
+            let mut v_packed = Vec::with_capacity(nkv * slice_bytes);
+            for h in 0..nkv {
+                let off = (h * head_pitch) as u64;
+                if slice_bytes > 0 {
+                    k_packed.extend_from_slice(&self.dev.download_bytes_at(k_buf, off, slice_bytes)?);
+                    v_packed.extend_from_slice(&self.dev.download_bytes_at(v_buf, off, slice_bytes)?);
+                }
+            }
+            k_layers.push(k_packed);
+            v_layers.push(v_packed);
+        }
+
+        Ok(KvPrefixSnapshot {
+            tokens: self.cached_tokens[..prefix_len].to_vec(),
+            kv_dtype: self.kv_dtype,
+            num_kv_heads: nkv,
+            head_dim: hd,
+            k_layers,
+            v_layers,
+        })
+    }
+
+    /// Restores a packed [`KvPrefixSnapshot`] directly into each KV head's `[0..prefix_len]`
+    /// VRAM region and updates `cur_pos` / `cached_tokens`.
+    pub fn restore_kv_snapshot(&mut self, snap: &KvPrefixSnapshot) -> Hc4jResult<()> {
+        let prefix_len = snap.tokens.len();
+        if snap.kv_dtype != self.kv_dtype
+            || snap.num_kv_heads != self.config.num_key_value_heads
+            || snap.head_dim != self.config.head_dim
+            || snap.k_layers.len() != self.k_caches.len()
+            || snap.v_layers.len() != self.v_caches.len()
+            || prefix_len > self.max_seq_len
+        {
+            return Err(Hc4jError::InvalidParam(
+                "KvPrefixSnapshot geometry or dtype mismatch",
+            ));
+        }
+        let elem_bytes = self.kv_dtype.byte_size();
+        let nkv = self.config.num_key_value_heads;
+        let hd = self.config.head_dim;
+        let head_pitch = self.max_seq_len * hd * elem_bytes;
+        let slice_bytes = prefix_len * hd * elem_bytes;
+
+        for i in 0..self.k_caches.len() {
+            if snap.k_layers[i].len() != nkv * slice_bytes
+                || snap.v_layers[i].len() != nkv * slice_bytes
+            {
+                return Err(Hc4jError::InvalidParam(
+                    "KvPrefixSnapshot layer byte size mismatch",
+                ));
+            }
+            for h in 0..nkv {
+                let src_off = h * slice_bytes;
+                let dst_off = (h * head_pitch) as u64;
+                if slice_bytes > 0 {
+                    self.dev.upload_buf_bytes_at(
+                        &self.k_caches[i],
+                        dst_off,
+                        &snap.k_layers[i][src_off..src_off + slice_bytes],
+                    )?;
+                    self.dev.upload_buf_bytes_at(
+                        &self.v_caches[i],
+                        dst_off,
+                        &snap.v_layers[i][src_off..src_off + slice_bytes],
+                    )?;
+                }
+            }
+        }
+        self.cur_pos = prefix_len;
+        self.cached_tokens = snap.tokens.clone();
+        Ok(())
+    }
+
     pub fn live_vram_bytes(&self) -> u64 {
         self.dev.vram_allocated_bytes()
     }
@@ -1505,10 +1614,12 @@ impl VulkanFastRunner {
 
     pub fn reset(&mut self) {
         self.cur_pos = 0;
+        self.cached_tokens.clear();
     }
 
     pub fn reset_kv_cache(&mut self) {
         self.cur_pos = 0;
+        self.cached_tokens.clear();
     }
 
     /// Toggles the pre-recorded reusable Decode `VkCommandBuffer` (default: enabled unless
@@ -1645,6 +1756,8 @@ impl VulkanFastRunner {
             }
             let (tok, prof) = res?;
             self.cur_pos = pos + 1;
+            self.cached_tokens.truncate(pos);
+            self.cached_tokens.push(token_id as i32);
             self.last_profiler = Some(prof.clone());
             return Ok((Some(tok), None, prof));
         }
@@ -1677,7 +1790,10 @@ impl VulkanFastRunner {
                 op.barrier_before,
             )?;
         }
-        self.record_lm_head_and_finish(pos + 1, greedy, true)
+        let (tok, logits, prof) = self.record_lm_head_and_finish(pos + 1, greedy, true)?;
+        self.cached_tokens.truncate(pos);
+        self.cached_tokens.push(token_id as i32);
+        Ok((tok, logits, prof))
     }
 
     fn record_lm_head_and_finish(
@@ -2421,6 +2537,8 @@ impl VulkanFastRunner {
                 let (tok, logits, prof) =
                     self.record_lm_head_and_finish(pos + m, greedy, true)?;
                 self.dev.reset_transient_pool()?;
+                self.cached_tokens.truncate(start_pos);
+                self.cached_tokens.extend(tokens.iter().map(|&t| t as i32));
                 total_prof.merge(&prof);
                 self.last_profiler = Some(total_prof.clone());
                 return Ok((tok, logits, total_prof));
@@ -2442,6 +2560,24 @@ impl VulkanFastRunner {
         prompt_tokens: &[u32],
         cfg: &GenerationConfig,
         stop_sequences: &[String],
+        on_text: F,
+    ) -> Hc4jResult<(String, GenerationStats)>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.reset_kv_cache();
+        self.generate_stream_from_cached(tokenizer, prompt_tokens, 0, cfg, stop_sequences, on_text)
+    }
+
+    /// Generates `max_new_tokens` reusing an already-populated KV prefix `[0..cached_prefix_len]`,
+    /// prefilling ONLY `prompt_tokens[cached_prefix_len..]`.
+    pub fn generate_stream_from_cached<F>(
+        &mut self,
+        tokenizer: &Tokenizer,
+        prompt_tokens: &[u32],
+        cached_prefix_len: usize,
+        cfg: &GenerationConfig,
+        stop_sequences: &[String],
         mut on_text: F,
     ) -> Hc4jResult<(String, GenerationStats)>
     where
@@ -2450,6 +2586,12 @@ impl VulkanFastRunner {
         if prompt_tokens.is_empty() {
             return Err(Hc4jError::InvalidParam("prompt_tokens must not be empty"));
         }
+        if cached_prefix_len >= prompt_tokens.len() || cached_prefix_len > self.cur_pos {
+            return Err(Hc4jError::InvalidParam(
+                "cached_prefix_len must be < prompt_tokens.len() and <= cur_pos",
+            ));
+        }
+        let suffix = &prompt_tokens[cached_prefix_len..];
         let greedy = cfg.sampler.temperature <= 0.0 && (cfg.sampler.repeat_penalty - 1.0).abs() < 1e-6;
         let stop_ids: Vec<u32> = if cfg.stop_token_ids.is_empty() {
             self.config.eos_token_ids.clone()
@@ -2464,7 +2606,7 @@ impl VulkanFastRunner {
 
         let t_prefill = Instant::now();
         let (prefill_tok, prefill_logits, prefill_prof) =
-            self.prefill_last(prompt_tokens, self.cur_pos, greedy, cfg.profile)?;
+            self.prefill_last(suffix, cached_prefix_len, greedy, cfg.profile)?;
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         let mut next_tok = if let Some(t) = prefill_tok {
@@ -2530,7 +2672,7 @@ impl VulkanFastRunner {
 
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         let prefill_tok_per_sec = if prefill_ms > 0.0 {
-            (prompt_tokens.len() as f64) * 1000.0 / prefill_ms
+            (suffix.len() as f64) * 1000.0 / prefill_ms
         } else {
             0.0
         };
@@ -2541,7 +2683,7 @@ impl VulkanFastRunner {
         };
 
         let profile_summary = if cfg.profile {
-            let mut msg = format!("prefill: {}", prefill_prof.format_summary(prompt_tokens.len()));
+            let mut msg = format!("prefill: {}", prefill_prof.format_summary(suffix.len()));
             if !generated.is_empty() {
                 msg.push_str(&format!(
                     " | decode: {}",
@@ -2556,6 +2698,8 @@ impl VulkanFastRunner {
         let stats = GenerationStats {
             tokens: generated.clone(),
             prompt_tokens: prompt_tokens.len(),
+            cached_prompt_tokens: cached_prefix_len,
+            prefill_new_tokens: suffix.len(),
             generated_tokens: generated.len(),
             prefill_ms,
             decode_ms,

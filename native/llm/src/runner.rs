@@ -17,6 +17,7 @@ use hc4rs::{
 
 use crate::config::ModelConfig;
 use crate::distributed::{DistributedRuntime, DistributedTpMlp, PersistentSplitKv};
+use crate::prefix_cache::KvPrefixSnapshot;
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use crate::weights::ModelWeights;
@@ -52,6 +53,8 @@ impl Default for GenerationConfig {
 pub struct GenerationStats {
     pub tokens: Vec<u32>,
     pub prompt_tokens: usize,
+    pub cached_prompt_tokens: usize,
+    pub prefill_new_tokens: usize,
     pub generated_tokens: usize,
     pub prefill_ms: f64,
     pub decode_ms: f64,
@@ -82,6 +85,7 @@ pub struct LlmRunner {
     kv_dtype: DType,
     max_seq_len: usize,
     cur_pos: usize,
+    cached_tokens: Vec<i32>,
     distributed: Option<DistributedRuntime>,
 }
 
@@ -134,6 +138,7 @@ impl LlmRunner {
             kv_dtype,
             max_seq_len: cap,
             cur_pos: 0,
+            cached_tokens: Vec::new(),
             distributed: None,
         })
     }
@@ -170,6 +175,128 @@ impl LlmRunner {
 
     pub fn current_pos(&self) -> usize {
         self.cur_pos
+    }
+
+    pub fn cached_tokens(&self) -> &[i32] {
+        &self.cached_tokens
+    }
+
+    pub fn has_distributed(&self) -> bool {
+        self.distributed.is_some()
+    }
+
+    /// Truncates the active KV-cache cursor in $O(1)$ without reallocating or copying VRAM.
+    pub fn truncate_kv_cache(&mut self, new_len: usize) {
+        if self.distributed.is_some() {
+            self.reset_kv_cache();
+            return;
+        }
+        let clamped = new_len.min(self.cur_pos);
+        self.cur_pos = clamped;
+        self.cached_tokens.truncate(clamped);
+    }
+
+    /// Exports a tightly packed host-RAM snapshot of KV prefix `[0..prefix_len]`.
+    pub fn export_kv_snapshot(&self, prefix_len: usize) -> Hc4jResult<KvPrefixSnapshot> {
+        if prefix_len > self.cur_pos || prefix_len > self.cached_tokens.len() {
+            return Err(Hc4jError::InvalidParam(
+                "export_kv_snapshot prefix_len exceeds populated KV cache",
+            ));
+        }
+        let elem_bytes = self.kv_dtype.byte_size();
+        let nkv = self.config.num_key_value_heads;
+        let hd = self.config.head_dim;
+        let head_pitch = self.max_seq_len * hd * elem_bytes;
+        let slice_bytes = prefix_len * hd * elem_bytes;
+        let full_bytes = nkv * head_pitch;
+
+        let mut k_layers = Vec::with_capacity(self.k_caches.len());
+        let mut v_layers = Vec::with_capacity(self.v_caches.len());
+        let mut raw_buf = vec![0u8; full_bytes];
+        for (k_t, v_t) in self.k_caches.iter().zip(self.v_caches.iter()) {
+            hc4rs::memory::download_bytes(k_t.id(), &mut raw_buf)?;
+            let mut k_packed = Vec::with_capacity(nkv * slice_bytes);
+            for h in 0..nkv {
+                let off = h * head_pitch;
+                k_packed.extend_from_slice(&raw_buf[off..off + slice_bytes]);
+            }
+            k_layers.push(k_packed);
+
+            hc4rs::memory::download_bytes(v_t.id(), &mut raw_buf)?;
+            let mut v_packed = Vec::with_capacity(nkv * slice_bytes);
+            for h in 0..nkv {
+                let off = h * head_pitch;
+                v_packed.extend_from_slice(&raw_buf[off..off + slice_bytes]);
+            }
+            v_layers.push(v_packed);
+        }
+
+        Ok(KvPrefixSnapshot {
+            tokens: self.cached_tokens[..prefix_len].to_vec(),
+            kv_dtype: self.kv_dtype,
+            num_kv_heads: nkv,
+            head_dim: hd,
+            k_layers,
+            v_layers,
+        })
+    }
+
+    /// Restores a packed [`KvPrefixSnapshot`] into VRAM and updates `cur_pos` / `cached_tokens`.
+    pub fn restore_kv_snapshot(&mut self, snap: &KvPrefixSnapshot) -> Hc4jResult<()> {
+        if self.distributed.is_some() {
+            return Err(Hc4jError::Unsupported(
+                "KV snapshot restore is disabled while distributed runtime is active",
+            ));
+        }
+        let prefix_len = snap.tokens.len();
+        if snap.kv_dtype != self.kv_dtype
+            || snap.num_kv_heads != self.config.num_key_value_heads
+            || snap.head_dim != self.config.head_dim
+            || snap.k_layers.len() != self.k_caches.len()
+            || snap.v_layers.len() != self.v_caches.len()
+            || prefix_len > self.max_seq_len
+        {
+            return Err(Hc4jError::InvalidParam(
+                "KvPrefixSnapshot geometry or dtype mismatch",
+            ));
+        }
+        let elem_bytes = self.kv_dtype.byte_size();
+        let nkv = self.config.num_key_value_heads;
+        let hd = self.config.head_dim;
+        let head_pitch = self.max_seq_len * hd * elem_bytes;
+        let slice_bytes = prefix_len * hd * elem_bytes;
+        let full_bytes = nkv * head_pitch;
+
+        let mut layer_buf = vec![0u8; full_bytes];
+        for i in 0..self.k_caches.len() {
+            if snap.k_layers[i].len() != nkv * slice_bytes
+                || snap.v_layers[i].len() != nkv * slice_bytes
+            {
+                return Err(Hc4jError::InvalidParam(
+                    "KvPrefixSnapshot layer byte size mismatch",
+                ));
+            }
+            layer_buf.fill(0);
+            for h in 0..nkv {
+                let src_off = h * slice_bytes;
+                let dst_off = h * head_pitch;
+                layer_buf[dst_off..dst_off + slice_bytes]
+                    .copy_from_slice(&snap.k_layers[i][src_off..src_off + slice_bytes]);
+            }
+            hc4rs::memory::write_bytes(self.k_caches[i].id(), &layer_buf)?;
+
+            layer_buf.fill(0);
+            for h in 0..nkv {
+                let src_off = h * slice_bytes;
+                let dst_off = h * head_pitch;
+                layer_buf[dst_off..dst_off + slice_bytes]
+                    .copy_from_slice(&snap.v_layers[i][src_off..src_off + slice_bytes]);
+            }
+            hc4rs::memory::write_bytes(self.v_caches[i].id(), &layer_buf)?;
+        }
+        self.cur_pos = prefix_len;
+        self.cached_tokens = snap.tokens.clone();
+        Ok(())
     }
 
     /// Attaches a persistent multi-GPU distributed runtime (Tensor-Parallel MLP + Zero-Reupload Split-KV)
@@ -214,6 +341,7 @@ impl LlmRunner {
     /// Resets sequence position (`cur_pos = 0`) without reallocating VRAM or distributed shards.
     pub fn reset(&mut self) {
         self.cur_pos = 0;
+        self.cached_tokens.clear();
         if let Some(ref mut dist) = self.distributed {
             dist.reset_kv();
         }
@@ -499,6 +627,8 @@ impl LlmRunner {
         }
 
         self.cur_pos = total_len;
+        self.cached_tokens.truncate(pos);
+        self.cached_tokens.extend_from_slice(&i32_tokens);
 
         // Slice last token BEFORE Final RMSNorm & LM head when only next-token logits are needed
         let norm_out = match final_norm_out {
@@ -742,6 +872,22 @@ impl LlmRunner {
         &mut self,
         prompt_tokens: &[u32],
         cfg: &GenerationConfig,
+        on_token: F,
+    ) -> Hc4jResult<GenerationStats>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.reset();
+        self.generate_from_cached(prompt_tokens, 0, cfg, on_token)
+    }
+
+    /// Generates `max_new_tokens` reusing an already-populated KV prefix `[0..cached_prefix_len]`,
+    /// prefilling ONLY `prompt_tokens[cached_prefix_len..]`.
+    pub fn generate_from_cached<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        cached_prefix_len: usize,
+        cfg: &GenerationConfig,
         mut on_token: F,
     ) -> Hc4jResult<GenerationStats>
     where
@@ -750,7 +896,12 @@ impl LlmRunner {
         if prompt_tokens.is_empty() {
             return Err(Hc4jError::InvalidParam("prompt_tokens must not be empty"));
         }
-        self.reset();
+        if cached_prefix_len >= prompt_tokens.len() || cached_prefix_len > self.cur_pos {
+            return Err(Hc4jError::InvalidParam(
+                "cached_prefix_len must be < prompt_tokens.len() and <= cur_pos",
+            ));
+        }
+        let suffix = &prompt_tokens[cached_prefix_len..];
 
         let mut stop_ids = cfg.stop_token_ids.clone();
         for &eos in &self.config.eos_token_ids {
@@ -839,7 +990,7 @@ impl LlmRunner {
 
         let (_, tp_allreduce_before, _, split_kv_uploaded_before) = self.distributed_stats();
         let t_prefill = Instant::now();
-        let prefill_logits = self.forward_prefill_last(prompt_tokens, 0)?;
+        let prefill_logits = self.forward_prefill_last(suffix, cached_prefix_len)?;
         self.engine.synchronize()?;
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
@@ -887,7 +1038,7 @@ impl LlmRunner {
             self.distributed_stats();
 
         let prefill_tok_per_sec = if prefill_ms > 0.0 {
-            (prompt_tokens.len() as f64) * 1000.0 / prefill_ms
+            (suffix.len() as f64) * 1000.0 / prefill_ms
         } else {
             0.0
         };
@@ -900,6 +1051,8 @@ impl LlmRunner {
         Ok(GenerationStats {
             tokens: generated.clone(),
             prompt_tokens: prompt_tokens.len(),
+            cached_prompt_tokens: cached_prefix_len,
+            prefill_new_tokens: suffix.len(),
             generated_tokens: generated.len(),
             prefill_ms,
             decode_ms,
@@ -929,6 +1082,23 @@ impl LlmRunner {
         prompt_tokens: &[u32],
         cfg: &GenerationConfig,
         stop_sequences: &[String],
+        on_text: F,
+    ) -> Hc4jResult<(String, GenerationStats)>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.reset();
+        self.generate_stream_from_cached(tokenizer, prompt_tokens, 0, cfg, stop_sequences, on_text)
+    }
+
+    /// Streams valid UTF-8 text chunks reusing an already-populated KV prefix `[0..cached_prefix_len]`.
+    pub fn generate_stream_from_cached<F>(
+        &mut self,
+        tokenizer: &Tokenizer,
+        prompt_tokens: &[u32],
+        cached_prefix_len: usize,
+        cfg: &GenerationConfig,
+        stop_sequences: &[String],
         mut on_text: F,
     ) -> Hc4jResult<(String, GenerationStats)>
     where
@@ -948,7 +1118,7 @@ impl LlmRunner {
         let mut stopped_by_seq = false;
         let mut client_aborted = false;
 
-        let mut stats = self.generate(prompt_tokens, &local_cfg, |tok_id| {
+        let mut stats = self.generate_from_cached(prompt_tokens, cached_prefix_len, &local_cfg, |tok_id| {
             let piece = decoder.push(tokenizer, tok_id, true);
             if piece.is_empty() {
                 return true;

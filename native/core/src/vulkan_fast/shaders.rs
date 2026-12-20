@@ -344,9 +344,10 @@ fn q4k_blk_lane_dot(
     is_hi: bool,
     sh0: u32,
     sh1: u32,
-    vp: u32,
-    ds0: vec2<f32>,
-    ds1: vec2<f32>,
+    dx0: f32,
+    dx1: f32,
+    sa0: f32,
+    sa1: f32,
     a0_0: u32, a0_1: u32, a0_2: u32, a0_3: u32,
     a1_0: u32, a1_1: u32, a1_2: u32, a1_3: u32,
 ) -> f32 {{
@@ -368,8 +369,10 @@ fn q4k_blk_lane_dot(
             + dot4I8Packed((qv.y >> 4u) & 0x0F0F0F0Fu, a1_1)
             + dot4I8Packed((qv.z >> 4u) & 0x0F0F0F0Fu, a1_2)
             + dot4I8Packed((qv.w >> 4u) & 0x0F0F0F0Fu, a1_3);
-    return dd.x * (f32(sc0) * ds0.x * f32(dp0) + f32(sc1) * ds1.x * f32(dp1))
-         - select(0.0, dd.y * (f32(mn0) * ds0.y + f32(mn1) * ds1.y), vp == 0u);
+    // Compute min-offset term from exact i32 lane sums (`dx * sa`) rather than `Q8_1`'s
+    // `f16` `s_val`, which overflows to `+Inf` when block sum exceeds `65,504`.
+    return dd.x * (f32(sc0) * dx0 * f32(dp0) + f32(sc1) * dx1 * f32(dp1))
+         - dd.y * (f32(mn0) * dx0 * sa0 + f32(mn1) * dx1 * sa1);
 }}
 "#
             );
@@ -448,7 +451,12 @@ fn q4_0_half_dot(
            + dot4I8Packed((qs0 >> 4u) & 0x0F0F0F0Fu, a_hi0)
            + dot4I8Packed(qs1 & 0x0F0F0F0Fu, a_lo1)
            + dot4I8Packed((qs1 >> 4u) & 0x0F0F0F0Fu, a_hi1);
-    return d_w * (a_ds.x * f32(dp) - select(0.0, 8.0 * a_ds.y, wg2 == 0u));
+    let sa = dot4I8Packed(0x01010101u, a_lo0)
+           + dot4I8Packed(0x01010101u, a_hi0)
+           + dot4I8Packed(0x01010101u, a_lo1)
+           + dot4I8Packed(0x01010101u, a_hi1);
+    // Avoid `Q8_1`'s `f16` `s_val` (overflows to `+Inf` when block sum exceeds `65,504`).
+    return d_w * a_ds.x * f32(dp - 8 * sa);
 }}
 "#
             );
@@ -511,27 +519,39 @@ fn main(
                 let a1_1 = A_Q8[a1_off + 1u];
                 let a1_2 = A_Q8[a1_off + 2u];
                 let a1_3 = A_Q8[a1_off + 3u];
+                let sa0 = f32(
+                    dot4I8Packed(0x01010101u, a0_0)
+                    + dot4I8Packed(0x01010101u, a0_1)
+                    + dot4I8Packed(0x01010101u, a0_2)
+                    + dot4I8Packed(0x01010101u, a0_3),
+                );
+                let sa1 = f32(
+                    dot4I8Packed(0x01010101u, a1_0)
+                    + dot4I8Packed(0x01010101u, a1_1)
+                    + dot4I8Packed(0x01010101u, a1_2)
+                    + dot4I8Packed(0x01010101u, a1_3),
+                );
 
                 let b_v = b * 9u;
                 acc0 = acc0 + q4k_blk_lane_dot(
-                    row0_v + b_v, block_lane, is_hi, sh0, sh1, vp, ds0, ds1,
+                    row0_v + b_v, block_lane, is_hi, sh0, sh1, ds0.x, ds1.x, sa0, sa1,
                     a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3,
                 );
                 if (has_r1) {{
                     acc1 = acc1 + q4k_blk_lane_dot(
-                        row1_v + b_v, block_lane, is_hi, sh0, sh1, vp, ds0, ds1,
+                        row1_v + b_v, block_lane, is_hi, sh0, sh1, ds0.x, ds1.x, sa0, sa1,
                         a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3,
                     );
                 }}
                 if (has_r2) {{
                     acc2 = acc2 + q4k_blk_lane_dot(
-                        row2_v + b_v, block_lane, is_hi, sh0, sh1, vp, ds0, ds1,
+                        row2_v + b_v, block_lane, is_hi, sh0, sh1, ds0.x, ds1.x, sa0, sa1,
                         a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3,
                     );
                 }}
                 if (has_r3) {{
                     acc3 = acc3 + q4k_blk_lane_dot(
-                        row3_v + b_v, block_lane, is_hi, sh0, sh1, vp, ds0, ds1,
+                        row3_v + b_v, block_lane, is_hi, sh0, sh1, ds0.x, ds1.x, sa0, sa1,
                         a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3,
                     );
                 }}

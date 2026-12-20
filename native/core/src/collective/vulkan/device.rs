@@ -274,7 +274,7 @@ pub(crate) fn create_device(
         (qf, "shared-queue")
     };
 
-    let mut ext_names: Vec<*const i8> = Vec::new();
+    let mut ext_names: Vec<*const std::ffi::c_char> = Vec::new();
     #[cfg(target_os = "linux")]
     {
         if ext.external_memory_fd {
